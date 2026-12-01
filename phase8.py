@@ -2110,7 +2110,9 @@ async def get_dashboard_summary(
     # identical to reports_router's "Requirements Received" card.
     from account_mode import load_account_modes
     _modes = await load_account_modes(db)
-    _rp: dict = {"rr_start": today_start_utc}
+    # Today window = CST midnight -> now (same start/end as the Reporting
+    # page's "Today"), so future-dated emails can't inflate the card.
+    _rp: dict = {"rr_start": today_start_utc, "rr_end": now_utc}
     _norm = "LOWER(TRIM(COALESCE(ge.account_email, '')))"
 
     def _in_list(values, tag):
@@ -2135,19 +2137,19 @@ async def get_dashboard_summary(
             COUNT(*) FILTER (WHERE NOT {_priv_sql}) AS pub,
             COUNT(*) FILTER (WHERE {_priv_sql}) AS priv
         FROM gmail_emails ge
-        WHERE ge.status_desc = 'Parsed' AND ge.date >= :rr_start
+        WHERE ge.status_desc = 'Parsed' AND ge.date >= :rr_start AND ge.date <= :rr_end
     """), _rp)).one()
     rep_public = int(_rr.pub or 0)
     rep_private = int(_rr.priv or 0)
 
     rep_jobs_applied = (await db.execute(
         select(func.count()).select_from(Application)
-        .where(Application.status == "SENT", Application.sent_at >= today_start_utc)
+        .where(Application.status == "SENT", Application.sent_at >= today_start_utc, Application.sent_at <= now_utc)
     )).scalar_one()
 
     rep_emails_sent = (await db.execute(
         select(func.count()).select_from(EmailQueue)
-        .where(EmailQueue.status == "SENT", EmailQueue.created_at >= today_start_utc)
+        .where(EmailQueue.status == "SENT", EmailQueue.created_at >= today_start_utc, EmailQueue.created_at <= now_utc)
     )).scalar_one()
 
     reports_summary_dto = DashboardReportSummaryDTO(

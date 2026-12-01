@@ -1358,6 +1358,7 @@ async def upload_attachment(
 @router.get("/api/consultant/email-queue/download-attachment")
 async def download_queue_attachment(
     ref: str = Query(...),
+    force_stream: bool = False,
     current_user: User = Depends(get_current_user),
 ):
     """
@@ -1393,6 +1394,33 @@ async def download_queue_attachment(
         raise HTTPException(status_code=400, detail="ref is required")
 
     import mimetypes as _mimetypes
+
+    # In-screen resume viewer (frontend ResumeFileDrawer) asks for the real
+    # file bytes with force_stream=true: the Spaces bucket has no CORS
+    # policy, so the browser can't fetch a presigned URL itself. Stream the
+    # bytes through this same-origin endpoint instead of returning JSON.
+    if force_stream:
+        from fastapi.responses import Response
+        basename = os.path.basename(clean_ref)
+        mime_type = _mimetypes.guess_type(basename)[0] or "application/octet-stream"
+        body_bytes = None
+        local_path = os.path.join(UPLOAD_DIR, basename)
+        if os.path.exists(local_path):
+            with open(local_path, "rb") as f:
+                body_bytes = f.read()
+        else:
+            from s3_service import download_file_from_s3
+            for key in (clean_ref, f"{EMAIL_ATTACHMENT_S3_PREFIX}{basename}"):
+                body_bytes, _ = await asyncio.to_thread(download_file_from_s3, key)
+                if body_bytes:
+                    break
+        if not body_bytes:
+            raise HTTPException(status_code=404, detail="Attachment file not found.")
+        return Response(
+            content=body_bytes,
+            media_type=mime_type,
+            headers={"Content-Disposition": "inline; filename=\"%s\"" % basename.encode("ascii", "ignore").decode().replace('"', "")},
+        )
 
     # 1. Try Spaces S3 presigned URL directly if ref is an S3 key
     if clean_ref.startswith(EMAIL_ATTACHMENT_S3_PREFIX) or clean_ref.startswith("resumes/") or "/" in clean_ref:
