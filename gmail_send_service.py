@@ -213,6 +213,7 @@ def build_mime_message(
     if cc:
         msg["Cc"] = cc
     msg["Subject"] = subject
+    msg["X-RAP-Email-Type"] = "application"
 
     for attachment_path in paths:
         if not os.path.exists(attachment_path):
