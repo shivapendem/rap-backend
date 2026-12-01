@@ -746,14 +746,20 @@ def _apply_gmail_search(where_clauses: list, params: dict, search: Optional[str]
                 _clause += " OR body_text ~* :search_phrase"
                 params["search_phrase"] = _ws_class.join(_words)
             where_clauses.append(_clause + ")")
-            # WHOLE-FIELD MATCH: anchored with ^...$ so the entire subject
-            # (or sender address / name) must equal the search -- nothing
-            # before or after it. Leading/trailing whitespace (incl. the
-            # invisible variants) is tolerated. "Alteryx Developer" matches
-            # only a subject that is exactly "Alteryx Developer", not
-            # "BI with Alteryx Developer - Charlotte, NC".
+            # PARTIAL MATCH (default): the phrase may appear ANYWHERE in the
+            # subject / sender address / sender name, so "Alteryx" finds
+            # "BI with Alteryx Developer - Charlotte, NC". Words of a
+            # multi-word search must still be adjacent and in order,
+            # separated only by whitespace (incl. the invisible variants).
+            # Unanchored ~* still uses the pg_trgm GIN indexes.
+            params["search"] = _ws_class.join(_words)
+            # EXACT-FIRST RANKING: the old whole-field pattern (anchored
+            # ^...$, leading/trailing whitespace tolerated) is kept as a
+            # SECOND parameter, used only by the list endpoint's ORDER BY so
+            # rows whose entire subject / sender equals the search sort
+            # above the merely-containing rows. It never filters anything.
             _ws_opt = _ws_class[:-1] + "*"
-            params["search"] = "^" + _ws_opt + _ws_class.join(_words) + _ws_opt + "$"
+            params["search_exact"] = "^" + _ws_opt + _ws_class.join(_words) + _ws_opt + "$"
 
 
 # PERF: the status dropdown used to send one list request per status (6
@@ -960,6 +966,20 @@ async def get_gmail_emails(
                    ge.processed, ge.classified_at, ge.classifier_tier, ge.job_posting_id,
                    ge.status_desc, ge.reason,"""
 
+    # Search active: rows whose WHOLE subject / sender equals the search sort
+    # first, then everything that merely contains it; each group keeps the
+    # normal newest-first order (id as a final tiebreak so paging is stable).
+    # No search: ordering is exactly as before.
+    if "search_exact" in params:
+        order_sql = (
+            "CASE WHEN (ge.subject ~* :search_exact"
+            " OR ge.from_address ~* :search_exact"
+            " OR ge.from_name ~* :search_exact) THEN 0 ELSE 1 END,"
+            " COALESCE(ge.fetched_at, ge.date) DESC, ge.id DESC"
+        )
+    else:
+        order_sql = "COALESCE(ge.fetched_at, ge.date) DESC"
+
     result = await db.execute(
         text(f"""
             SELECT {select_cols}
@@ -968,7 +988,7 @@ async def get_gmail_emails(
                    ) AS has_requirement
             FROM gmail_emails ge
             {where_sql}
-            ORDER BY COALESCE(ge.fetched_at, ge.date) DESC
+            ORDER BY {order_sql}
             LIMIT :limit OFFSET :offset
         """),
         params
