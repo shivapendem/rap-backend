@@ -7,7 +7,7 @@ import math
 import asyncio
 from typing import Optional, List
 from pathlib import Path
-from datetime import datetime, timezone, date
+from datetime import datetime, timezone, date, timedelta
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, BackgroundTasks
 from fastapi.responses import Response
 from pydantic import BaseModel, field_validator
@@ -212,6 +212,10 @@ class PaginatedResumes(BaseModel):
     page: int
     page_size: int
     total_pages: int
+    # Apply screen (?requirement_id=&user_id=): the resume already generated
+    # for this consultant + requirement, if any (one per pair — see
+    # _existing_generated_resume). Includes AI jobs still queued/running.
+    existing_generated: Optional[dict] = None
 
 async def _resolve_target_user(
     request_user_id: Optional[int],
@@ -678,7 +682,8 @@ async def generate_resume_from_template(
     }
 
 
-async def _queue_ai_resume(request: "ResumeCreateRequest", target_user_id: int, resume_info: dict, db: AsyncSession):
+async def _queue_ai_resume(request: "ResumeCreateRequest", target_user_id: int, resume_info: dict, db: AsyncSession,
+                           current_user: Optional[User] = None):
     """AI tailoring step 1 (backend, no AI): 40% gate on the BASE resume's JD
     skill match, build the draft (real profile + JD skills in the skill
     table), save it as 'ai_queued' with everything the cron job needs."""
@@ -722,6 +727,8 @@ async def _queue_ai_resume(request: "ResumeCreateRequest", target_user_id: int, 
         True,  # skills_only
     )
     generated_data = dict(generated_data)
+    if current_user is not None:
+        generated_data["generated_by"] = _generated_by(current_user)
     generated_data["ai_job"] = {
         "status": "queued",
         "requested_at": datetime.now(timezone.utc).isoformat(),
@@ -784,6 +791,18 @@ async def generate_resume(
     db: AsyncSession = Depends(get_db)
 ):
     target_user_id, target_user = await _resolve_target_user(request.user_id, current_user, db)
+
+    # ONE generated resume per consultant + requirement: a second Generate
+    # gets 409 with the existing resume, so the screen can offer it instead.
+    if request.requirement_id:
+        existing = await _existing_generated_resume(db, target_user_id, request.requirement_id, expire_stale=True)
+        if existing is not None:
+            raise HTTPException(status_code=409, detail={
+                "code": "already_generated",
+                "message": "A resume has already been generated for this candidate and requirement.",
+                "resume": _existing_generated_info(existing),
+            })
+
     resume_info = await _build_resume_info(target_user, db, request.experience_ids)
 
     # Guard rail: don't waste an AI call generating a resume from a profile
@@ -801,7 +820,7 @@ async def generate_resume(
         )
 
     if request.ai:
-        return await _queue_ai_resume(request, target_user_id, resume_info, db)
+        return await _queue_ai_resume(request, target_user_id, resume_info, db, current_user)
 
     try:
         jd_skills = request.jd_skills
@@ -887,6 +906,7 @@ async def generate_resume(
     # missing_skills so the review screen can still act on it before the
     # resume is actually finalized.
     resume_data_to_save = dict(generated_data)
+    resume_data_to_save["generated_by"] = _generated_by(current_user)
     if not request.draft:
         resume_data_to_save.pop("missing_skills", None)
 
@@ -1177,7 +1197,7 @@ async def upload_resume(
     return new_resume
 
 _JD_SCORE_SKIP_KEYS = {"missing_skills", "generation_notes", "job_description", "ats_score", "ats", "jd_skills",
-                       "jd_added", "ai_job"}
+                       "jd_added", "ai_job", "generated_by"}
 
 
 def _flatten_resume_text(value, out: list) -> None:
@@ -1269,6 +1289,78 @@ def _ai_forbidden_terms(real_text: str) -> list:
             continue
         out.update(t for t in names if len(t) >= 2 and t not in _AI_VOCAB_SKIP)
     return sorted(out)
+
+
+# ---------------------------------------------------------------------------
+# ONE generated resume per consultant + requirement.
+# Counts: draft, completed/generating, AI queued/running. Doesn't count:
+# failed jobs (AI or DOCX) and deleted resumes — those can be generated again.
+# ---------------------------------------------------------------------------
+_GEN_FAILED_STATUSES = ("ai_failed", "failed_generation", "failed_upload")
+# An AI job nobody has touched for this long is dead (cron stopped/crashed):
+# it no longer blocks a new generation.
+AI_JOB_STALE_MINUTES = int(os.getenv("AI_JOB_STALE_MINUTES", "10"))
+
+
+async def _existing_generated_resume(db: AsyncSession, user_id: int, requirement_id: int,
+                                     expire_stale: bool = False):
+    """Newest live generated resume for this consultant + requirement, or None.
+    A stale AI job (queued/running, untouched for AI_JOB_STALE_MINUTES) doesn't
+    count; with expire_stale=True it is also marked ai_failed, so the cron
+    can't still run it after a new generation was started."""
+    r = (await db.execute(
+        select(Resume)
+        .where(
+            Resume.user_id == user_id,
+            Resume.requirement_id == requirement_id,
+            Resume.status.notin_(_GEN_FAILED_STATUSES),
+            Resume.deleted_at.is_(None),
+        )
+        .order_by(Resume.created_at.desc())
+        .limit(1)
+    )).scalars().first()
+    if r is not None and r.status in ("ai_queued", "ai_running"):
+        touched = r.updated_at or r.created_at
+        if touched is not None and touched.tzinfo is None:
+            touched = touched.replace(tzinfo=timezone.utc)
+        if touched is not None and datetime.now(timezone.utc) - touched > timedelta(minutes=AI_JOB_STALE_MINUTES):
+            if expire_stale:
+                d = dict(r.data or {})
+                d["ai_job"] = {**(d.get("ai_job") or {}), "status": "failed",
+                               "error": f"Timed out — not processed within {AI_JOB_STALE_MINUTES} minutes"}
+                r.data = d
+                r.status = "ai_failed"
+                await db.commit()
+            return None
+    return r
+
+
+def _generated_by(user: User) -> dict:
+    """Who pressed Generate — stored in resume.data["generated_by"]."""
+    return {
+        "user_id": user.id,
+        "name": getattr(user, "full_name", None) or getattr(user, "email", None) or "",
+        "role": getattr(user, "role", None) or "",
+    }
+
+
+def _existing_generated_info(r: Resume) -> dict:
+    """What the 'already generated' alert shows."""
+    data = r.data or {}
+    by = data.get("generated_by") or {}
+    job = data.get("ai_job") or {}
+    return {
+        "id": r.id,
+        "title": r.title,
+        "status": r.status,  # draft | completed | generating | ai_queued | ai_running ...
+        "state": ("generating" if r.status in ("ai_queued", "ai_running")
+                  else "draft" if r.status == "draft" else "completed"),
+        "created_at": r.created_at.isoformat() if r.created_at else None,
+        "generated_by_name": by.get("name"),
+        "generated_by_role": by.get("role"),
+        "ats_score": r.ats_score,
+        "jd_match": job.get("tailored_match", r.ats_score),
+    }
 
 
 def _score_resume_vs_jd(resume_text: str, matchers: list):
@@ -1467,12 +1559,27 @@ async def list_resumes(
             len(response_data), requirement_id, elapsed_ms,
         )
 
+    # One-resume-per-requirement rule: tell the Apply screen if this
+    # consultant already has a generated resume for this requirement.
+    existing_generated = None
+    if requirement_id:
+        target_uid = current_user.id if current_user.role == "CONSULTANT" else user_id
+        if target_uid:
+            ex = await _existing_generated_resume(db, target_uid, requirement_id)
+            if ex is not None:
+                existing_generated = _existing_generated_info(ex)
+                for item in response_data:
+                    if item.id == ex.id and item.jd_match_score is not None:
+                        existing_generated["jd_match"] = item.jd_match_score
+                        break
+
     return PaginatedResumes(
         data=response_data,
         total=total,
         page=page,
         page_size=page_size,
-        total_pages=total_pages
+        total_pages=total_pages,
+        existing_generated=existing_generated,
     )
 
 class BaseResumeTextDTO(BaseModel):
