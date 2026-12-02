@@ -170,11 +170,6 @@ async def get_pending_matches(
     matching engine writes, so this can never disagree with the
     Requirements page's per-requirement count again.
 
-    PAGINATION UNIT: a page is `pageSize` REQUIREMENTS (default 100), each
-    returned with ALL of its matching rows, so the UI's requirement cards
-    are never split across pages. `total`/`totalPages` count requirements;
-    `totalMatches` is the number of candidate-match rows across all pages.
-
     status values: MATCHING (default) | APPLIED | REJECTED | NOT_ELIGIBLE.
     Near Miss no longer exists anywhere — a soft/borderline role match is
     rejected at validate_match()'s gate itself, so every MATCHING row is
@@ -340,82 +335,49 @@ async def get_pending_matches(
             )
         return stmt
 
-    # PAGINATION BY REQUIREMENT ("pagination shows fewer than 100"): a page
-    # used to be 100 match ROWS, which the UI then folded into requirement
-    # cards -- so a page showed far fewer than 100 cards, a requirement's
-    # candidates could be split across two pages, and the "N to apply"
-    # badge disagreed with the "N matched" pill. A page is now `pageSize`
-    # REQUIREMENTS, each with ALL of its matching rows (same filters).
-    #
-    # Step 1: rank the requirements that have at least one row passing the
-    # filters (newest match first) and page over THAT list. count(*) over()
-    # runs after GROUP BY, so it is the number of requirements; the summed
-    # per-group row counts give the number of match rows.
-    rank_stmt = _base_stmt(select(
-        RequirementConsultantMatch.requirement_id.label("rid"),
-        func.max(RequirementConsultantMatch.created_at).label("latest"),
-        func.count().over().label("_total_reqs"),
-        func.sum(func.count(RequirementConsultantMatch.id)).over().label("_total_rows"),
+    # Fetch rows and total_count in a single pass via COUNT(*) OVER() window function
+    # instead of executing the 5-table join twice.
+    stmt = _base_stmt(select(
+        RequirementConsultantMatch.id,
+        RequirementConsultantMatch.requirement_id,
+        Requirement.role.label("requirement_title"),
+        func.coalesce(Requirement.client, Requirement.vendor).label("requirement_company"),
+        Requirement.vendor_email.label("requirement_vendor_email"),
+        Requirement.raw_email_id,
+        Requirement.account_email,
+        Requirement.mode,
+        RequirementConsultantMatch.consultant_id,
+        Consultant.full_name.label("consultant_name"),
+        Consultant.email.label("consultant_email"),
+        RequirementConsultantMatch.match_score,
+        RequirementConsultantMatch.score_breakdown,
+        RequirementConsultantMatch.match_reason,
+        RequirementConsultantMatch.status,
+        RequirementConsultantMatch.resume_status,
+        RequirementConsultantMatch.created_at,
+        RequirementConsultantMatch.updated_at,
+        has_sent_app.label("has_sent_application"),
+        func.count().over().label("_total_count"),
     ))
-    rank_stmt = (
-        rank_stmt.group_by(RequirementConsultantMatch.requirement_id)
-        .order_by(
-            func.max(RequirementConsultantMatch.created_at).desc(),
-            RequirementConsultantMatch.requirement_id.desc(),
+    stmt = (
+        stmt.order_by(
+            RequirementConsultantMatch.created_at.desc(),
+            RequirementConsultantMatch.match_score.desc(),
+            RequirementConsultantMatch.id.desc(),
         )
         .offset((page - 1) * pageSize)
         .limit(pageSize)
     )
-    rank_rows = (await db.execute(rank_stmt)).mappings().all()
 
-    if rank_rows:
-        total_count = int(rank_rows[0]["_total_reqs"] or 0)
-        total_rows = int(rank_rows[0]["_total_rows"] or 0)
+    result = await db.execute(stmt)
+    rows = result.mappings().all()
+    if rows:
+        total_count = int(rows[0]["_total_count"] or 0)
     elif page > 1:
-        # Page past the end: no rows to read the totals from, so count them.
-        count_stmt = _base_stmt(select(
-            func.count(func.distinct(RequirementConsultantMatch.requirement_id)),
-            func.count(RequirementConsultantMatch.id),
-        ).select_from(RequirementConsultantMatch))
-        c_reqs, c_rows = (await db.execute(count_stmt)).one()
-        total_count, total_rows = int(c_reqs or 0), int(c_rows or 0)
+        count_stmt = _base_stmt(select(func.count(RequirementConsultantMatch.id)).select_from(RequirementConsultantMatch))
+        total_count = int((await db.execute(count_stmt)).scalar_one() or 0)
     else:
-        total_count, total_rows = 0, 0
-
-    page_req_ids = [r["rid"] for r in rank_rows]
-    req_rank = {rid: i for i, rid in enumerate(page_req_ids)}
-
-    # Step 2: every row (same filters) for exactly those requirements.
-    rows = []
-    if page_req_ids:
-        stmt = _base_stmt(select(
-            RequirementConsultantMatch.id,
-            RequirementConsultantMatch.requirement_id,
-            Requirement.role.label("requirement_title"),
-            func.coalesce(Requirement.client, Requirement.vendor).label("requirement_company"),
-            Requirement.vendor_email.label("requirement_vendor_email"),
-            Requirement.raw_email_id,
-            Requirement.account_email,
-            Requirement.mode,
-            RequirementConsultantMatch.consultant_id,
-            Consultant.full_name.label("consultant_name"),
-            Consultant.email.label("consultant_email"),
-            RequirementConsultantMatch.match_score,
-            RequirementConsultantMatch.score_breakdown,
-            RequirementConsultantMatch.match_reason,
-            RequirementConsultantMatch.status,
-            RequirementConsultantMatch.resume_status,
-            RequirementConsultantMatch.created_at,
-            RequirementConsultantMatch.updated_at,
-            has_sent_app.label("has_sent_application"),
-        )).where(RequirementConsultantMatch.requirement_id.in_(page_req_ids))
-        rows = list((await db.execute(stmt)).mappings().all())
-        # Keep each requirement's rows together, in page order, best score first.
-        rows.sort(key=lambda r: (
-            req_rank.get(r["requirement_id"], len(req_rank)),
-            -(_safe_float(r["match_score"]) or 0.0),
-            -(r["id"] or 0),
-        ))
+        total_count = 0
 
     # PERF: Batch-load the "N matched" and "N more rejected" counts for the
     # current page's unique requirements in one quick grouped query, rather
@@ -474,10 +436,7 @@ async def get_pending_matches(
 
     return {
         "matches": output,
-        # `total` / `totalPages` count REQUIREMENTS (what a page is made of);
-        # `totalMatches` is the number of candidate-match rows across all pages.
         "total": total_count,
-        "totalMatches": total_rows,
         "page": page,
         "pageSize": pageSize,
         "totalPages": (total_count + pageSize - 1) // pageSize if total_count else 1,
