@@ -11,11 +11,13 @@ from models import AppSetting
 DEFAULT_BUDGET_USD = 200.0
 
 # Rough per-1K-token pricing — adjust to match your actual AI provider
+# USD per 1K tokens. BUG FIX: "gpt-6-luna" was listed 4 times with different
+# prices (only the last, 5x too high, was used). GPT-6 list prices per 1M:
+# Luna $0.10 in / $0.50 out, Sol $2 / $10, Astra $10 / $50.
 MODEL_PRICING = {
-    "gpt-6-luna": {"input": 0.005, "output": 0.015},
-    "gpt-6-luna": {"input": 0.00015, "output": 0.0006},
-    "gpt-6-luna": {"input": 0.03, "output": 0.06},
-    "gpt-6-luna": {"input": 0.0005, "output": 0.0015},
+    "gpt-6-luna": {"input": 0.0001, "output": 0.0005},
+    "gpt-6-sol": {"input": 0.002, "output": 0.010},
+    "gpt-6-astra": {"input": 0.010, "output": 0.050},
     "claude-sonnet-4-6": {"input": 0.003, "output": 0.015},
 }
 DEFAULT_PRICING = {"input": 0.005, "output": 0.015}

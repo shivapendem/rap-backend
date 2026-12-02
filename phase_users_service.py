@@ -175,7 +175,7 @@ async def _consultant_to_dto(db: AsyncSession, c: Consultant) -> ConsultantAdmin
             last_login_at, resume_info = user_row
 
         resumes_result = await db.execute(
-            select(func.count()).select_from(Resume).where(Resume.user_id == c.user_id)  # pylint: disable=not-callable  # pyright: ignore[reportOptionalCall, reportCallIssue]
+            select(func.count()).select_from(Resume).where(Resume.user_id == c.user_id, Resume.status.notin_(("ai_queued", "ai_running", "ai_failed")))  # pylint: disable=not-callable  # pyright: ignore[reportOptionalCall, reportCallIssue]
         )
         total_resumes_generated = resumes_result.scalar_one() or 0
 
@@ -328,7 +328,11 @@ async def _consultants_to_dtos_bulk(db: AsyncSession, consultants: List[Consulta
     if user_ids:
         resume_rows = (await db.execute(
             select(Resume.user_id, func.count())
-            .where(Resume.user_id.in_(user_ids))
+            .where(
+                Resume.user_id.in_(user_ids),
+                # AI tailoring jobs (queued/running/failed) aren't resumes yet.
+                Resume.status.notin_(("ai_queued", "ai_running", "ai_failed")),
+            )
             .group_by(Resume.user_id)
         )).all()
         resume_counts = {uid: cnt for uid, cnt in resume_rows}

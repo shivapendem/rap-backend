@@ -519,11 +519,144 @@ def classify(skill: str) -> str:
     return "tech"
 
 
+# ---------------------------------------------------------------------------
+# CATEGORY FIX ("skills added in the wrong category / Other"): common tools
+# the KB doesn't know (they all fell into "Other Tools & Technologies") and a
+# few KB entries in the wrong bucket (JUnit/TestNG under Monitoring, Copilot
+# under AI/ML). Checked BEFORE the KB. Keys are matched with _norm().
+# ---------------------------------------------------------------------------
+_DEVOPS, _MON, _QA = "DevOps & CI/CD", "Testing & Monitoring", "Testing & QA"
+_RAW_CATEGORY_OVERRIDES = {
+    _DEVOPS: ["argocd", "argo cd", "argo", "pulumi", "kustomize", "circleci", "circle ci", "bamboo", "teamcity",
+              "spinnaker", "nexus", "nexus repository", "artifactory", "jfrog", "jfrog artifactory", "octopus deploy",
+              "travis ci", "flux", "fluxcd", "packer", "vagrant", "istio", "envoy", "consul", "linkerd", "nomad",
+              "rancher", "podman", "sonarqube", "sonar", "harness", "codepipeline", "aws codepipeline", "codebuild",
+              "aws codebuild", "github actions", "gitlab ci", "gitlab ci/cd", "azure pipelines", "tekton"],
+    _MON: ["kibana", "logstash", "appdynamics", "pagerduty", "opsgenie", "sumo logic", "graylog", "loki", "jaeger",
+           "opentelemetry", "fluentd", "fluent bit", "sentry", "elk", "elk stack", "prometheus", "grafana", "datadog",
+           "splunk", "new relic", "dynatrace", "nagios", "zabbix", "cloudwatch", "aws cloudwatch", "azure monitor",
+           "app insights", "application insights", "stackdriver", "solarwinds", "thousandeyes"],
+    _QA: ["junit", "junit5", "testng", "pytest", "appium", "mockito", "jest", "mocha", "chai", "karate",
+          "robot framework", "rest assured", "restassured", "soapui", "katalon", "testrail", "xunit", "nunit",
+          "jasmine", "karma", "enzyme", "react testing library", "specflow", "behave", "tosca", "uft", "qtp",
+          "testcomplete", "browserstack", "sauce labs", "gatling", "locust", "k6", "postman", "selenium",
+          "selenium webdriver", "cypress", "playwright", "cucumber", "jmeter", "loadrunner"],
+    "Data Warehousing": ["synapse", "azure synapse", "azure synapse analytics", "teradata", "vertica", "snowflake",
+                         "redshift", "amazon redshift", "bigquery", "google bigquery", "netezza", "greenplum"],
+    "Data Engineering & Governance": ["talend", "ssis", "datastage", "ibm datastage", "matillion", "fivetran", "airbyte",
+                                      "glue", "aws glue", "nifi", "apache nifi", "collibra", "alation", "purview",
+                                      "microsoft purview", "great expectations", "ab initio", "informatica",
+                                      "informatica powercenter", "iics", "dbt", "azure data factory", "adf",
+                                      "data factory", "airflow", "apache airflow", "dagster", "prefect", "databricks",
+                                      "delta lake", "unity catalog", "etl", "elt"],
+    "Big Data & Streaming": ["flink", "apache flink", "kinesis", "aws kinesis", "activemq", "pulsar", "apache pulsar",
+                             "storm", "event hubs", "azure event hubs", "pub/sub", "pubsub", "kafka streams",
+                             "confluent", "confluent kafka", "kafka", "apache kafka", "rabbitmq", "spark", "pyspark",
+                             "apache spark", "spark streaming", "hadoop", "hdfs", "hive", "hbase", "sqoop", "oozie",
+                             "mapreduce", "impala", "presto", "trino", "emr", "aws emr", "sqs", "sns", "ibm mq"],
+    "AI / ML & GenAI": ["scikit-learn", "sklearn", "scikit learn", "openai", "openai api", "azure openai", "hugging face",
+                        "huggingface", "transformers", "xgboost", "lightgbm", "keras", "mlflow", "sagemaker",
+                        "aws sagemaker", "vertex ai", "azure ml", "azure machine learning", "llamaindex", "llama index",
+                        "nlp", "natural language processing", "computer vision", "opencv", "spacy", "nltk", "bert",
+                        "gpt", "generative ai", "genai", "prompt engineering", "fine-tuning", "langgraph", "crewai",
+                        "autogen", "bedrock", "aws bedrock", "machine learning", "deep learning"],
+    "Vector Databases & Search": ["pinecone", "faiss", "weaviate", "milvus", "chroma", "chromadb", "qdrant", "pgvector",
+                                  "opensearch", "solr", "apache solr", "elasticsearch", "azure ai search",
+                                  "azure cognitive search"],
+    "AI-Assisted Development": ["copilot", "github copilot", "chatgpt", "claude", "codeium", "tabnine", "cursor",
+                                "windsurf", "amazon q", "codewhisperer"],
+    "Frontend Frameworks & Tools": ["tailwind", "tailwind css", "tailwindcss", "material ui", "mui", "jquery", "webpack",
+                                    "vite", "sass", "scss", "less", "svelte", "ember", "backbone", "storybook", "figma",
+                                    "nextjs", "next.js", "nuxt", "nuxt.js", "redux", "rxjs", "ngrx", "chakra ui",
+                                    "ant design", "styled components", "babel", "gulp", "grunt"],
+    "Backend Frameworks & APIs": ["express", "express.js", "expressjs", "django", "flask", "fastapi", "entity framework",
+                                  "entity framework core", "ef core", "nestjs", "nest.js", "laravel", "rails",
+                                  "ruby on rails", "struts", "jax-rs", "ado.net", "linq", "wcf", "soap", "swagger",
+                                  "openapi", "signalr", "apigee", "kong", "aws api gateway", "api gateway",
+                                  "azure api management", "quarkus", "micronaut", "vert.x", "gin", "fiber", "celery",
+                                  "sqlalchemy", "mybatis", "jdbc", "jpa", "graphql", "grpc", "rest", "rest api",
+                                  "rest apis", "restful", "restful apis", "web api", "microservices", "node.js",
+                                  "nodejs", "node"],
+    "Application & Web Servers": ["nginx", "apache tomcat", "tomcat", "weblogic", "oracle weblogic", "websphere",
+                                  "ibm websphere", "jboss", "wildfly", "iis", "apache http server", "apache httpd",
+                                  "haproxy", "gunicorn", "uvicorn"],
+    "Programming Languages": ["rust", "ruby", "php", "perl", "r", "matlab", "cobol", "vb.net", "vba", "objective-c",
+                              "dart", "elixir", "haskell", "lua", "groovy", "c", "c++", "f#", "clojure", "fortran",
+                              "abap", "apex", "shell", "shell scripting", "unix shell scripting", "t-sql", "tsql"],
+    "Security & Identity": ["okta", "active directory", "azure ad", "azure active directory", "entra id",
+                            "microsoft entra id", "vault", "hashicorp vault", "keycloak", "ping identity", "pingfederate",
+                            "cyberark", "sailpoint", "kerberos", "ldap", "jwt", "sso", "owasp", "snyk", "veracode",
+                            "checkmarx", "fortify", "burp suite", "nessus", "qualys", "crowdstrike", "siem",
+                            "aws iam", "iam", "oauth", "oauth2", "oauth 2.0", "openid connect", "oidc", "saml", "mfa",
+                            "aws kms", "key vault", "azure key vault", "wiz", "prisma cloud"],
+    "Networking": ["f5", "cisco", "palo alto", "vpn", "firewall", "firewalls", "bgp", "ospf", "vlan", "wireshark",
+                   "load balancing", "load balancer", "load balancers", "cdn", "cloudflare", "route 53", "aws route 53",
+                   "vpc", "aws vpc", "tcp/ip", "dns", "dhcp", "http", "https"],
+    "Operating Systems & Virtualization": ["rhel", "red hat", "red hat linux", "centos", "ubuntu", "debian",
+                                           "hyper-v", "citrix", "solaris", "aix", "windows server", "linux", "unix",
+                                           "vmware", "vsphere", "esxi", "macos", "windows"],
+    "Databases & Data Stores": ["cosmos db", "azure cosmos db", "sqlite", "mariadb", "db2", "ibm db2", "couchbase",
+                                "neo4j", "firebase", "firestore", "aurora", "amazon aurora", "dynamodb", "redis",
+                                "memcached", "mongodb", "cassandra", "postgresql", "postgres", "mysql", "oracle",
+                                "oracle db", "sql server", "ms sql server", "mssql", "azure sql", "rds", "aws rds",
+                                "pl/sql", "plsql", "sql", "nosql", "influxdb", "timescaledb", "clickhouse", "hbase"],
+    "Data Processing & Visualization": ["ssrs", "qlik", "qlikview", "qlik sense", "qliksense", "matplotlib", "seaborn",
+                                        "plotly", "d3.js", "d3", "alteryx", "sas", "spss", "power bi", "powerbi",
+                                        "tableau", "looker", "looker studio", "excel", "ms excel", "pandas", "numpy",
+                                        "superset", "metabase", "cognos", "microstrategy"],
+    "Version Control & Collaboration": ["svn", "subversion", "slack", "microsoft teams", "trello", "azure boards",
+                                        "asana", "notion", "git", "github", "gitlab", "bitbucket", "jira", "confluence",
+                                        "tfs", "perforce", "mercurial"],
+    "Mobile Development": ["xamarin", "ionic", "swiftui", "jetpack compose", "flutter", "react native", "android",
+                           "ios", "swift", "kotlin", "objective c"],
+    "Enterprise Platforms": ["dynamics 365", "microsoft dynamics", "oracle ebs", "peoplesoft", "guidewire", "pega",
+                             "appian", "sharepoint", "power apps", "powerapps", "power automate", "power platform",
+                             "sap s/4hana", "s/4hana", "sap hana", "salesforce", "sap", "servicenow", "workday",
+                             "mulesoft", "boomi", "dell boomi", "tibco", "outsystems", "netsuite"],
+    "Cloud Platforms": ["aws", "amazon web services", "azure", "microsoft azure", "gcp", "google cloud",
+                        "google cloud platform", "oci", "oracle cloud", "ibm cloud", "lambda", "aws lambda", "ec2",
+                        "aws ec2", "s3", "aws s3", "ecs", "aws ecs", "fargate", "azure functions", "app service",
+                        "azure app service", "cloud run", "cloud functions", "gke", "aks", "eks", "openshift",
+                        "kubernetes", "docker", "terraform", "cloudformation", "ansible", "chef", "puppet",
+                        "helm", "jenkins", "azure devops", "maven", "gradle"],
+}
+# The last list (cloud-platform list) also names IaC/CI tools above for lookup
+# completeness — first category wins, so those keep their earlier category.
+CATEGORY_OVERRIDES: dict[str, str] = {}
+for _cat, _names in _RAW_CATEGORY_OVERRIDES.items():
+    for _n in _names:
+        CATEGORY_OVERRIDES.setdefault(_norm(_n), _cat)
+# IaC / containers / CI belong with DevOps even though listed last above.
+for _n in ("kubernetes", "docker", "terraform", "cloudformation", "ansible", "chef", "puppet", "helm", "jenkins",
+           "azure devops", "maven", "gradle", "gke", "aks", "eks", "openshift"):
+    CATEGORY_OVERRIDES[_norm(_n)] = _DEVOPS
+
+_CLOUD_PREFIX_RE = re.compile(r"^(aws|amazon|azure|microsoft azure|gcp|google cloud|oci)\b")
+
+
+def _override_category(skill: str) -> Optional[str]:
+    n = _norm(skill)
+    if n in CATEGORY_OVERRIDES:
+        return CATEGORY_OVERRIDES[n]
+    n2 = re.sub(r"\s*\(.*?\)\s*", " ", n).strip()
+    if n2 in CATEGORY_OVERRIDES:
+        return CATEGORY_OVERRIDES[n2]
+    for pre in ("apache ", "microsoft ", "amazon ", "aws ", "azure ", "google "):
+        if n2.startswith(pre) and n2[len(pre):] in CATEGORY_OVERRIDES:
+            return CATEGORY_OVERRIDES[n2[len(pre):]]
+    if _CLOUD_PREFIX_RE.match(n2):  # any other AWS/Azure/GCP service
+        return "Cloud Platforms"
+    return None
+
+
 def category_for(skill: str, kind: str, existing_categorizer=None) -> str:
     if kind == "practice":
         return "Methodologies & Practices"
     if kind == "domain":
         return "Domain Knowledge"
+    over = _override_category(skill)
+    if over:
+        return over
     canon = kb_lookup(skill)
     if canon:
         return KB[canon]["cat"]
@@ -542,6 +675,149 @@ def category_for(skill: str, kind: str, existing_categorizer=None) -> str:
         if any(_kw_hit(n, k) for k in kws):
             return cat
     return "Other Tools & Technologies"
+
+
+# ---------------------------------------------------------------------------
+# ROW PLACEMENT FIX: a new skill joins the resume's EXISTING row that fits
+# best, even when the row has its own name ("Monitoring Tools", "Cloud & IaC",
+# "Languages", "Tools"...). Before, only an exact category-name match was
+# used, so e.g. Prometheus started a new "Testing & Monitoring" row next to
+# the candidate's "Monitoring" row.
+# ---------------------------------------------------------------------------
+OTHER_CATEGORY = "Other Tools & Technologies"
+_TITLE_RULES: list[tuple[str, str]] = [
+    (r"ai[- ]?assisted|copilot", "AI-Assisted Development"),
+    (r"vector|search", "Vector Databases & Search"),
+    (r"machine learning|\bml\b|\bai\b|gen ?ai|\bllm|data science|deep learning|\bnlp\b", "AI / ML & GenAI"),
+    (r"warehous", "Data Warehousing"),
+    (r"big data|stream|hadoop|spark|messag|event", "Big Data & Streaming"),
+    (r"\betl\b|\belt\b|data engineer|data integration|pipeline|governance|orchestration tools", "Data Engineering & Governance"),
+    (r"\bbi\b|business intelligence|visuali|reporting|analytics|dashboard", "Data Processing & Visualization"),
+    (r"monitor|observab|logging|\bapm\b|alerting", "Testing & Monitoring"),
+    (r"test|\bqa\b|quality", "Testing & QA"),
+    (r"app(lication)? server|web server|middleware", "Application & Web Servers"),
+    (r"database|\bdbs?\b|data ?store|\bsql\b|rdbms|nosql|storage", "Databases & Data Stores"),
+    (r"devops|ci ?/ ?cd|ci-cd|cicd|\bbuild|deploy|release|container|orchestration|infrastructure|\biac\b|"
+     r"configuration management|automation tools", "DevOps & CI/CD"),
+    (r"cloud|\baws\b|azure|\bgcp\b", "Cloud Platforms"),
+    (r"front ?-?end|\bui\b|user interface", "Frontend Frameworks & Tools"),
+    (r"web tech|\bweb\b|markup", "Web Technologies"),
+    (r"back ?-?end|framework|\bapis?\b|server[- ]side|librar", "Backend Frameworks & APIs"),
+    (r"language|programming|scripting|coding", "Programming Languages"),
+    (r"version|source control|\bscm\b|collaborat|project management|ticketing", "Version Control & Collaboration"),
+    (r"operating|\bos\b|virtuali|linux|unix|windows", "Operating Systems & Virtualization"),
+    (r"securi|identity|\biam\b|access", "Security & Identity"),
+    (r"network", "Networking"),
+    (r"mobile|android|\bios\b", "Mobile Development"),
+    (r"method|practice|process|sdlc|agile", "Methodologies & Practices"),
+    (r"\berp\b|\bcrm\b|enterprise|salesforce|\bsap\b|servicenow|low[- ]code", "Enterprise Platforms"),
+    (r"domain|industry|functional", "Domain Knowledge"),
+    (r"other|misc|additional|tools", OTHER_CATEGORY),
+]
+_TITLE_RULES_RE = [(re.compile(p, re.I), c) for p, c in _TITLE_RULES]
+# When no row of the same kind exists, the closest kind to join instead.
+RELATED_CATEGORIES: dict[str, list[str]] = {
+    "Data Warehousing": ["Databases & Data Stores", "Data Engineering & Governance", "Big Data & Streaming"],
+    "Data Engineering & Governance": ["Big Data & Streaming", "Data Warehousing"],
+    "Big Data & Streaming": ["Data Engineering & Governance"],
+    "Data Processing & Visualization": ["Data Engineering & Governance"],
+    "Vector Databases & Search": ["AI / ML & GenAI", "Databases & Data Stores"],
+    "AI-Assisted Development": ["AI / ML & GenAI"],
+    "Web Technologies": ["Frontend Frameworks & Tools"],
+    "Frontend Frameworks & Tools": ["Web Technologies"],
+    "Application & Web Servers": ["Web Technologies", "Operating Systems & Virtualization"],
+    "Version Control & Collaboration": ["DevOps & CI/CD"],
+    "Mobile Development": ["Frontend Frameworks & Tools"],
+}
+
+
+# DevOps is one canonical category but resumes often split it: a skill of one
+# of these kinds prefers a row whose title names that kind.
+_DEVOPS_SUBTYPES = [
+    ({"terraform", "pulumi", "cloudformation", "ansible", "chef", "puppet", "packer", "vagrant", "saltstack", "bicep"},
+     re.compile(r"\biac\b|infrastructure|provision|config", re.I)),
+    ({"docker", "kubernetes", "k8s", "eks", "aks", "gke", "openshift", "helm", "kustomize", "istio", "envoy", "linkerd",
+      "rancher", "podman", "consul", "nomad"},
+     re.compile(r"container|orchestrat|kubernetes|\bk8s\b", re.I)),
+    ({"jenkins", "github actions", "gitlab ci", "gitlab ci/cd", "circleci", "bamboo", "teamcity", "spinnaker", "argocd",
+      "argo cd", "flux", "fluxcd", "azure devops", "azure pipelines", "maven", "gradle", "sonarqube", "nexus",
+      "artifactory", "jfrog", "harness", "octopus deploy", "travis ci", "tekton", "codepipeline", "codebuild"},
+     re.compile(r"ci ?/ ?cd|ci-cd|cicd|\bci\b|\bcd\b|build|deploy|release|pipeline", re.I)),
+]
+_DEVOPS_SUBTYPES = [({_norm(x) for x in names}, rx) for names, rx in _DEVOPS_SUBTYPES]
+
+
+# Title for a NEW row when no existing row fits. "Testing & Monitoring" now
+# only holds monitoring tools (test frameworks go to Testing & QA).
+NEW_ROW_TITLES = {"Testing & Monitoring": "Monitoring & Observability"}
+
+
+def title_categories(title: str) -> list:
+    """Every canonical category a row title names, strongest first
+    ("Testing & Monitoring" -> [Testing & Monitoring, Testing & QA])."""
+    t = str(title or "").strip()
+    out = []
+    for rx, cat in _TITLE_RULES_RE:
+        if t and rx.search(t) and cat not in out:
+            out.append(cat)
+    return out
+
+
+def title_category(title: str) -> Optional[str]:
+    """Canonical category a table row's own title stands for (None if unclear)."""
+    t = str(title or "").strip()
+    if not t:
+        return None
+    for rx, cat in _TITLE_RULES_RE:
+        if rx.search(t):
+            return cat
+    return None
+
+
+def _row_content_share(row: dict, cat: str, cache: dict) -> float:
+    names = [x for x in _table_skill_names(row) if x.strip()]
+    if not names:
+        return 0.0
+    hits = 0
+    for x in names:
+        key = x.strip().lower()
+        if key not in cache:
+            cache[key] = category_for(x, classify(x))
+        hits += cache[key] == cat
+    return hits / len(names)
+
+
+def best_row_for(table: list, cat: str, _cache: Optional[dict] = None, skill: Optional[str] = None) -> Optional[dict]:
+    """The existing row a skill of category `cat` should join, or None."""
+    cache = _cache if _cache is not None else {}
+    rows = [r for r in table if isinstance(r, dict)]
+    if not rows:
+        return None
+    related = RELATED_CATEGORIES.get(cat, [])
+    best, best_score = None, 0.0
+    for r in rows:
+        title = str(r.get("category") or "")
+        tcats = title_categories(title)
+        tcat = tcats[0] if tcats else None
+        score = 0.0
+        if title.strip().lower() == cat.lower():
+            score += 100
+        if tcat == cat:
+            score += 50
+        elif cat in tcats:
+            score += 35
+        score += 40 * _row_content_share(r, cat, cache)
+        if skill and cat == "DevOps & CI/CD":
+            nk = _norm(skill)
+            score += sum(30 for names, rx in _DEVOPS_SUBTYPES if nk in names and rx.search(title))
+        if cat != OTHER_CATEGORY:
+            if tcat in related:
+                score += 20
+            score += 15 * max((_row_content_share(r, rc, cache) for rc in related), default=0.0)
+        if score > best_score:
+            best, best_score = r, score
+    # Needs a real signal: the row's title, half its skills, or a related row title.
+    return best if best_score >= 20 else None
 
 
 _MONTHS = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
@@ -615,8 +891,13 @@ def augment_resume_with_jd_skills(
     *,
     today: Optional[date] = None,
     existing_categorizer=None,
+    skills_only: bool = False,
 ) -> dict:
-    """Mutates and returns resume_data. Safe to call more than once."""
+    """Mutates and returns resume_data. Safe to call more than once.
+
+    skills_only=True (AI tailoring): only step 1 — JD skills go into the skill
+    table. No template bullets / summary sentences: the cron's GPT-6 Luna job
+    writes those from the candidate's REAL experience instead."""
     today = today or date.today()
     if not isinstance(resume_data, dict):
         return resume_data
@@ -693,17 +974,34 @@ def augment_resume_with_jd_skills(
     # ---- write skill table + flat list
     by_cat = {row.get("category"): row for row in table if isinstance(row, dict)}
     uses_dicts = any(isinstance(x, dict) for row in table if isinstance(row, dict) for x in (row.get("skills") or []))
+    place_cache: dict = {}
     for a in added_skills:
         entry = {"name": a["name"], "isPrimary": False} if uses_dicts else a["name"]
-        row = by_cat.get(a["category"])
+        # Best EXISTING row (own name, own skills or a related kind), else new row.
+        row = by_cat.get(a["category"]) or best_row_for(table, a["category"], place_cache, a["name"])
         if row is None:
-            row = {"category": a["category"], "skills": []}
+            row = {"category": NEW_ROW_TITLES.get(a["category"], a["category"]), "skills": []}
             table.append(row)
             by_cat[a["category"]] = row
+        if not isinstance(row.get("skills"), list):
+            row["skills"] = _table_skill_names(row)
         row["skills"].append(entry)
+        a["category"] = row.get("category") or a["category"]  # review dialog shows the real row
         flat.append(a["name"])
     resume_data["technical_proficiencies"] = table
     resume_data["skills"] = flat
+
+    if skills_only:
+        resume_data["missing_skills"] = [x["name"] for x in skipped if x["reason"] == "certification"] + cert_notes
+        resume_data["jd_added"] = {
+            "skills": added_skills,
+            "bullets": [],
+            "summary": [],
+            "table_only": [a["name"] for a in added_skills],
+            "no_bullet": [],
+            "skipped": skipped,
+        }
+        return resume_data
 
     # ---- 2) WORK EXPERIENCE: at most MAX_NEW_BULLETS new points in the two most
     # recent projects (MAX_BULLETS_PER_PROJECT each). One point = one category,
