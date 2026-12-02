@@ -183,6 +183,73 @@ def _ats_score(
 
 
 # ---------------------------------------------------------------------------
+# JD ↔ resume SKILL MATCH (Apply screen "JD xx%")
+#   % = JD skills found in the resume ÷ JD skills — no free points.
+#   Whole-word + alias matching: "Java" ≠ "JavaScript", "Go" ≠ "Good",
+#   "C" ≠ "C++"/any letter c, "K8s" counts as Kubernetes.
+#   Build the matchers ONCE per JD, then score every resume with them.
+#   (_ats_score above is left as-is for the AI generation flow.)
+# ---------------------------------------------------------------------------
+
+# Aliases too common as plain words to count on their own ("go" → only "golang").
+_SKILL_MATCH_AMBIGUOUS = {"go", "ts", "js", "ml", "es6"}
+
+
+def _skill_terms(skill: str, alias_table: Dict[str, List[str]]) -> List[str]:
+    s = (skill or "").strip().lower()
+    if not s:
+        return []
+    terms = {s}
+    for canon, aliases in alias_table.items():
+        low = [a.lower() for a in aliases]
+        if s == canon.lower() or s in low:
+            terms = {canon.lower(), *low}
+            break
+    return [t for t in terms if t and t not in _SKILL_MATCH_AMBIGUOUS]
+
+
+def skill_match_terms(jd_skills: List[str]) -> List[tuple]:
+    """[(jd_skill, [terms])] — one entry per distinct skill (alias duplicates
+    like "K8s" + "Kubernetes" count once). JSON-safe: the AI resume job
+    stores this so the cron scores with exactly the same terms."""
+    from phase3 import _SKILL_ALIASES
+    out: List[tuple] = []
+    seen: set = set()
+    for skill in jd_skills or []:
+        terms = _skill_terms(skill, _SKILL_ALIASES)
+        key = frozenset(terms) or (skill or "").strip().lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append((skill, sorted(terms, key=len, reverse=True)))
+    return out
+
+
+def build_skill_matchers(jd_skills: List[str]) -> List[tuple]:
+    """[(jd_skill, compiled_regex | None)] built from skill_match_terms().
+    None = only an ambiguous alias (e.g. JD says just "Go") — never matches."""
+    matchers: List[tuple] = []
+    for skill, terms in skill_match_terms(jd_skills):
+        if not terms:
+            matchers.append((skill, None))
+            continue
+        alt = "|".join(re.escape(t) for t in terms)
+        matchers.append((skill, re.compile(r"(?<![a-z0-9])(?:" + alt + r")(?![a-z0-9+#])")))
+    return matchers
+
+
+def skill_match_score(matchers: List[tuple], resume_text: str) -> tuple[int, List[str], List[str]]:
+    """(percent, matched, missing) for one resume against prebuilt matchers."""
+    low = (resume_text or "").lower()
+    matched: List[str] = []
+    missing: List[str] = []
+    for skill, pat in matchers:
+        (matched if pat is not None and pat.search(low) else missing).append(skill)
+    pct = round(len(matched) * 100 / len(matchers)) if matchers else 0
+    return pct, matched, missing
+
+
+# ---------------------------------------------------------------------------
 # Task 2 — AI Resume Tailoring System Prompt (verbatim from Phase 6 doc)
 # ---------------------------------------------------------------------------
 

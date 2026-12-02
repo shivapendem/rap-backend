@@ -131,6 +131,13 @@ class ResumeCreateRequest(BaseModel):
     # skill table, recent-project bullets and summary (skill_augment.py).
     # When omitted, skills are detected from job_description instead.
     jd_skills: Optional[List[str]] = None
+    # AI tailoring (Apply screen): needs requirement_id and a base resume
+    # that matches the JD's skills at AI_RESUME_MIN_BASE_MATCH% or more.
+    # The draft is saved as status 'ai_queued'; rap_python_cron
+    # (GPT-6 Luna) writes the summary/experience points and sets it to
+    # 'draft' (cron_resume_ai.py / resume_ai_service.py). The client polls
+    # GET /api/resume/{id}/ai-status until then.
+    ai: bool = False
 
 async def _get_resume_for_user(db: AsyncSession, resume_id: int, current_user: User):
     if current_user.role == "ADMIN":
@@ -671,6 +678,105 @@ async def generate_resume_from_template(
     }
 
 
+async def _queue_ai_resume(request: "ResumeCreateRequest", target_user_id: int, resume_info: dict, db: AsyncSession):
+    """AI tailoring step 1 (backend, no AI): 40% gate on the BASE resume's JD
+    skill match, build the draft (real profile + JD skills in the skill
+    table), save it as 'ai_queued' with everything the cron job needs."""
+    if not request.requirement_id:
+        raise HTTPException(status_code=422, detail={"message": "AI tailoring needs a requirement.", "code": "no_requirement"})
+
+    from phase6 import build_skill_matchers, skill_match_score, skill_match_terms
+    jd_skills, jd_role = await _requirement_jd_skills(db, request.requirement_id)
+
+    # Candidate's REAL text: stored base resume + every string in the profile.
+    base_text = (await db.execute(
+        select(Consultant.base_resume_text).where(Consultant.user_id == target_user_id)
+    )).scalar_one_or_none() or ""
+    parts: list = []
+    _flatten_resume_text(resume_info, parts)
+    real_text = (base_text + " " + " ".join(p for p in parts if isinstance(p, str)))
+
+    # Same number the Apply dropdown shows for "Base Resume".
+    base_pct, base_matched, base_missing = (0, [], [])
+    if jd_skills:
+        base_pct, base_matched, base_missing = skill_match_score(
+            build_skill_matchers(jd_skills), base_text if base_text.strip() else real_text
+        )
+        if base_pct < AI_RESUME_MIN_BASE_MATCH:
+            raise HTTPException(status_code=422, detail={
+                "message": (f"Low fit: the base resume matches {base_pct}% of this JD's skills. "
+                            f"AI tailoring needs {AI_RESUME_MIN_BASE_MATCH}% or more."),
+                "code": "low_fit",
+                "base_match": base_pct,
+                "min_match": AI_RESUME_MIN_BASE_MATCH,
+            })
+
+    # Draft = real profile + JD skills in the skill table (no template points).
+    gen_skills = list(dict.fromkeys([*(request.jd_skills or []), *jd_skills]))
+    generated_data, _rl, _usage = await asyncio.to_thread(
+        generate_tailored_resume,
+        resume_info,
+        request.job_description or "General Role",
+        request.target_role,
+        gen_skills,
+        True,  # skills_only
+    )
+    generated_data = dict(generated_data)
+    generated_data["ai_job"] = {
+        "status": "queued",
+        "requested_at": datetime.now(timezone.utc).isoformat(),
+        "base_match": base_pct,
+        "base_matched": base_matched,
+        "base_missing": base_missing,
+        "jd_terms": [[s, t] for s, t in skill_match_terms(jd_skills)],
+        "forbidden_terms": _ai_forbidden_terms(real_text),
+        "target_role": request.target_role or jd_role,
+    }
+
+    new_resume = Resume(
+        user_id=target_user_id,
+        requirement_id=request.requirement_id,
+        title=request.title,
+        target_role=request.target_role,
+        job_description=request.job_description,
+        data=generated_data,
+        status="ai_queued",
+        ats_score=None,
+        template=request.template or "classic",
+    )
+    db.add(new_resume)
+    await db.commit()
+    await db.refresh(new_resume)
+    return new_resume
+
+
+@router.get("/{resume_id}/ai-status")
+async def get_ai_resume_status(
+    resume_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Light poll for an AI tailoring job: status only (no data/S3 work)
+    until the cron finishes; then the client loads GET /api/resume/{id}."""
+    resume = await _get_resume_for_user(db, resume_id, current_user)
+    if not resume:
+        raise HTTPException(status_code=404, detail="Resume not found")
+    job = (resume.data or {}).get("ai_job") or {}
+    return {
+        "id": resume.id,
+        "status": resume.status,  # ai_queued | ai_running | draft (done) | ai_failed
+        "done": resume.status not in ("ai_queued", "ai_running"),
+        "ats_score": resume.ats_score,
+        "base_match": job.get("base_match"),
+        "tailored_match": job.get("tailored_match"),
+        # AI cost of THIS resume (GPT-6 Luna), written by rap_python_cron.
+        "model": job.get("model"),
+        "cost_usd": job.get("cost_usd"),
+        "cost_inr": job.get("cost_inr"),
+        "error": job.get("error"),
+    }
+
+
 @router.post("/generate", response_model=ResumeResponse)
 async def generate_resume(
     request: ResumeCreateRequest,
@@ -693,6 +799,9 @@ async def generate_resume(
                 "missing_fields": missing_fields,
             },
         )
+
+    if request.ai:
+        return await _queue_ai_resume(request, target_user_id, resume_info, db)
 
     try:
         jd_skills = request.jd_skills
@@ -883,6 +992,8 @@ async def finalize_resume(
     # jd_added only drives the review dialog's highlight/✕ list; the
     # added skills/bullets/summary points themselves stay in the resume.
     finalized_data.pop("jd_added", None)
+    # AI tailoring bookkeeping (cron job inputs/stats) — not resume content.
+    finalized_data.pop("ai_job", None)
 
     resume.data = finalized_data
     resume.template = request.template or "classic"
@@ -1065,7 +1176,8 @@ async def upload_resume(
 
     return new_resume
 
-_JD_SCORE_SKIP_KEYS = {"missing_skills", "generation_notes", "job_description", "ats_score", "ats", "jd_skills"}
+_JD_SCORE_SKIP_KEYS = {"missing_skills", "generation_notes", "job_description", "ats_score", "ats", "jd_skills",
+                       "jd_added", "ai_job"}
 
 
 def _flatten_resume_text(value, out: list) -> None:
@@ -1111,16 +1223,61 @@ async def _requirement_jd_skills(db: AsyncSession, requirement_id: int):
     return skills, (req_row.role or "")
 
 
-def _score_resume_vs_jd(resume_text: str, jd_skills: list, role: str):
-    """Same scorer as generation (phase6._ats_score), with alias
-    canonicals appended so "k8s" counts for Kubernetes etc."""
-    from phase6 import _ats_score
-    from phase3 import _SKILL_ALIASES as _p3_aliases
-    from skill_augment import verify_detected_skills
-    text = resume_text or ""
-    text += " " + " ".join(verify_detected_skills(text, list(_p3_aliases.keys()), _p3_aliases))
-    total, _kw, _role, _fmt, matched, missing = _ats_score(jd_skills, text, role)
-    return int(round(total)), len(matched), missing
+# ---------------------------------------------------------------------------
+# AI resume tailoring (GPT-6 Luna, runs in rap_python_cron)
+# ---------------------------------------------------------------------------
+# Base resume must match at least this % of the JD's skills to tailor with AI.
+AI_RESUME_MIN_BASE_MATCH = int(os.getenv("AI_RESUME_MIN_BASE_MATCH", "40"))
+# Resume rows in these states are AI jobs, not resumes — hidden from lists.
+AI_JOB_STATUSES = ("ai_queued", "ai_running", "ai_failed")
+# Too common as plain words to police in AI-written text.
+_AI_VOCAB_SKIP = {"go", "ts", "js", "ml", "es6", "rest", "apis", "spring", "s3", "lambda", "sso", "iac",
+                  "web services", "version control", "restful", "elt", "jpa", "adf", "aks", "eks", "mcp",
+                  "chef", "puppet", "cursor", "windsurf", "hive", "oracle", "tableau", "apex", "elk",
+                  "dns", "dhcp", "c", "r", "sql", "excel"}
+
+
+def _ai_tool_groups() -> list:
+    """Every known tool/skill as a group of its names (phase3 aliases +
+    skill_augment KB), e.g. {"ci/cd", "ci/cd pipelines", "cicd"}."""
+    from phase3 import _SKILL_ALIASES
+    from skill_augment import KB, kb_lookup
+    groups: dict = {}
+    for canon, aliases in _SKILL_ALIASES.items():
+        key = (kb_lookup(canon) or canon).lower()
+        groups.setdefault(key, set()).update([canon.lower(), *[a.lower() for a in aliases]])
+    for canon, e in KB.items():
+        groups.setdefault(str(canon).lower(), set()).update(
+            [str(canon).lower(), *[str(a).lower() for a in (e.get("aliases") or [])]]
+        )
+    return [{t.strip() for t in g if t and t.strip()} for g in groups.values()]
+
+
+def _ai_forbidden_terms(real_text: str) -> list:
+    """Names of tools the candidate has NOT used anywhere in their real
+    profile — an AI-written point naming one of these is dropped by the cron.
+    A tool counts as used when ANY of its names appears ("CI/CD automation"
+    allows "CI/CD pipelines")."""
+    low = (real_text or "").lower()
+
+    def present(t: str) -> bool:
+        return t in low and re.search(r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9+#])", low) is not None
+
+    out = set()
+    for names in _ai_tool_groups():
+        if any(present(t) for t in names if len(t) >= 2):
+            continue
+        out.update(t for t in names if len(t) >= 2 and t not in _AI_VOCAB_SKIP)
+    return sorted(out)
+
+
+def _score_resume_vs_jd(resume_text: str, matchers: list):
+    """JD skill match % for one resume (phase6.skill_match_score):
+    JD skills found ÷ JD skills, whole-word + aliases, no free points.
+    `matchers` comes from phase6.build_skill_matchers(jd_skills), built once."""
+    from phase6 import skill_match_score
+    pct, matched, missing = skill_match_score(matchers, resume_text)
+    return pct, len(matched), missing
 
 
 @router.get("/list", response_model=PaginatedResumes)
@@ -1163,18 +1320,24 @@ async def list_resumes(
     if search:
         query = query.where(Resume.title.ilike(f"%{search}%"))
 
-    count_query = select(func.count()).select_from(query.subquery())
-    total = (await db.execute(count_query)).scalar_one()
-
+    # AI tailoring jobs (queued/running/failed) are not resumes yet.
+    query = query.where(Resume.status.notin_(AI_JOB_STATUSES))
     query = query.order_by(Resume.created_at.desc())
     # JD-match mode (Apply screen): score every resume, so no paging.
+    # PERF: no separate COUNT query (total = rows loaded) and the stored JD
+    # text column is never loaded (it is dropped from this response anyway).
     if requirement_id:
+        from sqlalchemy.orm import defer
+        query = query.options(defer(Resume.job_description))
+        resumes = (await db.execute(query)).scalars().all()
+        total = len(resumes)
         page = 1
         page_size = max(total, 1)
     else:
+        count_query = select(func.count()).select_from(query.subquery())
+        total = (await db.execute(count_query)).scalar_one()
         query = query.offset((page - 1) * page_size).limit(page_size)
-
-    resumes = (await db.execute(query)).scalars().all()
+        resumes = (await db.execute(query)).scalars().all()
     total_pages = math.ceil(total / page_size) if page_size > 0 else 0
     base_resume_text = ""
 
@@ -1189,7 +1352,7 @@ async def list_resumes(
             "requirement_id": r.requirement_id,
             "title": r.title,
             "target_role": r.target_role,
-            "job_description": r.job_description,
+            "job_description": None if requirement_id else r.job_description,
             "data": r.data or {},
             "s3_key": r.s3_key,
             "s3_url": generate_presigned_url(r.s3_key) if (r.s3_key and not requirement_id) else None,
@@ -1259,17 +1422,24 @@ async def list_resumes(
         try:
             jd_skills, jd_role = await _requirement_jd_skills(db, requirement_id)
             if jd_skills:
+                from phase6 import build_skill_matchers
+                matchers = build_skill_matchers(jd_skills)  # once per JD
                 for item in response_data:
                     if item.is_base:
                         text = base_resume_text
                     else:
-                        parts: list = [item.title or "", item.target_role or ""]
+                        # Resume CONTENT only — the title/target role is
+                        # usually the JD role name ("Java Developer") and
+                        # would count "Java" as matched for free.
+                        parts: list = []
                         _flatten_resume_text(item.data or {}, parts)
                         text = " ".join(parts)
-                    score, matched_n, missing = _score_resume_vs_jd(text, jd_skills, jd_role)
+                    if not text.strip():
+                        continue  # nothing to score — UI falls back to ATS chip
+                    score, matched_n, missing = _score_resume_vs_jd(text, matchers)
                     item.jd_match_score = score
                     item.jd_matched_count = matched_n
-                    item.jd_total = len(jd_skills)
+                    item.jd_total = len(matchers)
                     item.jd_missing = missing[:3]
                 # Base stays first; the rest best JD match first.
                 base_items = [i for i in response_data if i.is_base]

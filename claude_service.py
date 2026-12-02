@@ -160,15 +160,35 @@ def categorize_skills(skills: list[str]) -> list[dict]:
             if any(p.search(skill) for p in patterns):
                 matched_category = category
                 break
+        if not matched_category:
+            # CATEGORY FIX: before giving up ("Other Tools & Technologies"),
+            # ask skill_augment's larger tool list (ArgoCD, Django, Okta,
+            # Pinecone, Rust ... all used to land in Other).
+            try:
+                from skill_augment import category_for as _sa_category_for, classify as _sa_classify
+                kind = _sa_classify(skill)
+                if kind not in ("cert", "junk"):
+                    cat = _sa_category_for(skill, kind)
+                    if cat and cat != "Other Tools & Technologies":
+                        matched_category = cat
+            except Exception:  # noqa: BLE001
+                pass
         if matched_category:
             buckets.setdefault(matched_category, []).append(skill)
         else:
             unmatched.append(skill)
 
+    known_order = [category for category, _ in SKILL_CATEGORIES]
     result = [
         {"category": category, "skills": buckets[category]}
-        for category, _ in SKILL_CATEGORIES
+        for category in known_order
         if category in buckets
+    ]
+    # Categories that only skill_augment knows, in first-seen order.
+    result += [
+        {"category": category, "skills": skills}
+        for category, skills in buckets.items()
+        if category not in known_order
     ]
     if unmatched:
         result.append({"category": "Other Tools & Technologies", "skills": unmatched})
@@ -580,6 +600,7 @@ def _compute_missing_jd_skills(real_skills: list, job_description: str, limit: i
 def generate_tailored_resume(
     resume_info: dict, job_description: str, target_role: Optional[str] = None,
     jd_skills: Optional[list] = None,
+    skills_only: bool = False,
 ) -> tuple[dict, dict, Optional[dict]]:
     """
     Builds a structured JSON resume from resume_info and job_description
@@ -692,18 +713,34 @@ def generate_tailored_resume(
         if missing:
             missing_categorized = categorize_skills(missing)
             existing_by_category = {cat.get("category"): cat for cat in real_tech_proficiencies}
+            # ROW PLACEMENT FIX: join the best existing row even when its
+            # title differs ("Monitoring" for Testing & Monitoring skills).
+            try:
+                from skill_augment import best_row_for as _sa_best_row
+            except Exception:  # noqa: BLE001
+                _sa_best_row = None
+            _place_cache: dict = {}
             for mc in missing_categorized:
-                existing_cat = existing_by_category.get(mc["category"])
-                if existing_cat is not None:
+                for skill in mc["skills"]:
+                    existing_cat = existing_by_category.get(mc["category"])
+                    if existing_cat is None and _sa_best_row is not None:
+                        existing_cat = _sa_best_row(real_tech_proficiencies, mc["category"], _place_cache, skill)
+                    if existing_cat is None:
+                        try:
+                            from skill_augment import NEW_ROW_TITLES as _sa_new_titles
+                        except Exception:  # noqa: BLE001
+                            _sa_new_titles = {}
+                        existing_cat = {"category": _sa_new_titles.get(mc["category"], mc["category"]), "skills": []}
+                        real_tech_proficiencies.append(existing_cat)
+                        existing_by_category[mc["category"]] = existing_cat
                     existing_skills = existing_cat.get("skills")
                     existing_list = (
                         existing_skills if isinstance(existing_skills, list)
-                        else [s.strip() for s in str(existing_skills or "").split(",") if s.strip()]
+                        else [x.strip() for x in str(existing_skills or "").split(",") if x.strip()]
                     )
-                    existing_cat["skills"] = existing_list + mc["skills"]
-                else:
-                    real_tech_proficiencies.append(mc)
-                    existing_by_category[mc["category"]] = mc
+                    # Keep the row's format: {"name","isPrimary"} rows get dicts.
+                    item = {"name": skill, "isPrimary": False} if any(isinstance(x, dict) for x in existing_list) else skill
+                    existing_cat["skills"] = existing_list + [item]
     real_education = resume_info.get("education") or resume_info.get("educational_background") or []
     real_certifications = resume_info.get("certifications") or []
 
@@ -759,7 +796,11 @@ def generate_tailored_resume(
         if not skills_for_jd:
             skills_for_jd = detect_jd_skills(job_description)
         if skills_for_jd:
-            augment_resume_with_jd_skills(result, skills_for_jd, existing_categorizer=categorize_skills)
+            # skills_only=True: AI tailoring — skill table only; the cron's
+            # GPT-6 Luna job writes the summary/experience points.
+            augment_resume_with_jd_skills(
+                result, skills_for_jd, existing_categorizer=categorize_skills, skills_only=skills_only,
+            )
     except Exception as exc:  # noqa: BLE001
         print(f"skill_augment failed, returning resume without JD skill additions: {exc}")
 

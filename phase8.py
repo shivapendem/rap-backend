@@ -1481,6 +1481,26 @@ async def ai_usage_consultants(
     
     return sorted(data, key=lambda x: x.total_cost_usd, reverse=True)
 
+async def _logged_openai_resume_usage(db: AsyncSession, since: datetime):
+    """(tokens, cost_usd, count) of OpenAI calls WE logged in ai_usage_logs
+    (AI resume tailoring, GPT-6 Luna, from rap_python_cron). OpenAI's own
+    usage/costs API already includes these calls, so they are subtracted
+    from the OpenAI totals to get email-parsing usage — otherwise every AI
+    resume was counted twice (once as "Parsing", once as "Resume")."""
+    row = (await db.execute(
+        select(
+            func.coalesce(func.sum(AIUsageLog.input_tokens + AIUsageLog.output_tokens), 0),
+            func.coalesce(func.sum(AIUsageLog.estimated_cost), 0),
+            func.count(AIUsageLog.id),
+        ).where(
+            AIUsageLog.created_at >= since,
+            AIUsageLog.purpose != "email_parsing",
+            AIUsageLog.model.ilike("gpt%"),
+        )
+    )).one()
+    return int(row[0] or 0), float(row[1] or 0), int(row[2] or 0)
+
+
 @router.get("/ai-usage/stats", response_model=AIUsageStatsDTO)
 async def ai_usage_stats(
     db: AsyncSession = Depends(get_db),
@@ -1510,15 +1530,22 @@ async def ai_usage_stats(
         ).where(AIUsageLog.created_at >= month_start, AIUsageLog.purpose != "email_parsing")
     )).one()
 
+    # OpenAI totals include the AI resume calls -> parsing = OpenAI - resumes.
+    oa_res_tokens, oa_res_cost, oa_res_count = await _logged_openai_resume_usage(db, month_start)
+    parsing_cost = max(0.0, float(summary["cost_usd"] or 0) - oa_res_cost)
+    parsing_tokens = max(0, int(summary["tokens"] or 0) - oa_res_tokens)
+    parsing_calls = max(0, int(summary["requests"] or 0) - oa_res_count)
+
     budget = await get_budget_threshold(db)
-    total_cost = summary["cost_usd"]
+    # Budget covers ALL AI spend: email parsing + resume generation.
+    total_cost = parsing_cost + float(resume_cost or 0)
     used_pct = (total_cost / budget * 100) if budget > 0 else 0.0
     return AIUsageStatsDTO(
-        total_cost_usd=round(total_cost, 4),
-        total_calls=summary["requests"],
+        total_cost_usd=round(parsing_cost, 4),
+        total_calls=parsing_calls,
         budget_usd=budget,
         budget_used_pct=round(used_pct, 2),
-        total_tokens=summary["tokens"],
+        total_tokens=parsing_tokens,
         resume_generation_tokens=int(resume_tokens or 0),
         resume_generation_cost_usd=round(float(resume_cost or 0), 4),
         resume_generation_count=int(resume_count or 0),
@@ -1571,6 +1598,18 @@ async def ai_usage_daily(
         .group_by(day_col)
     )).all()
     resume_daily = {str(d): float(c or 0) for d, c in rows}
+    # Same day split for OpenAI-billed resume calls (GPT-6 Luna): they are
+    # inside openai_daily already, so take them out of the parsing line.
+    oa_rows = (await db.execute(
+        select(day_col, func.coalesce(func.sum(AIUsageLog.estimated_cost), 0))
+        .where(AIUsageLog.created_at >= start_dt, AIUsageLog.purpose != "email_parsing",
+               AIUsageLog.model.ilike("gpt%"))
+        .group_by(day_col)
+    )).all()
+    for d, c in oa_rows:
+        key = str(d)
+        if key in openai_daily:
+            openai_daily[key] = max(0.0, openai_daily[key] - float(c or 0))
 
     if cost_buckets is None and not resume_daily:
         return []
@@ -1801,6 +1840,10 @@ async def _queue_depth(db: AsyncSession):
         "batch_parse": await _safe_count(
             db, "batch_parse",
             "SELECT COUNT(*) FROM gmail_emails WHERE status_desc IN ('Batch Queued', 'Batch Submitted')"),
+        # cron_resume_ai.py: AI resume tailoring (GPT-6 Luna)
+        "resume_ai": await _safe_count(
+            db, "resume_ai",
+            "SELECT COUNT(*) FROM resumes WHERE status IN ('ai_queued', 'ai_running')"),
     }
     known = [v for v in breakdown.values() if v is not None]
     total = sum(known) if known else None
@@ -2012,7 +2055,10 @@ async def get_dashboard_summary(
         select(func.count()).select_from(ProcessingError).where(ProcessingError.status == "OPEN")
     )).scalar_one()
 
-    # 6. AI Cost this month (Claude from DB + OpenAI from client)
+    # 6. AI Cost this month — same formula as the AI Usage page:
+    # email parsing (OpenAI bill minus the GPT-6 Luna resume calls it already
+    # contains) + every resume generation we logged. Before, resume calls were
+    # counted twice (inside the OpenAI bill AND from ai_usage_logs).
     claude_cost = (await db.execute(
         select(func.coalesce(func.sum(AIUsageLog.estimated_cost), 0))
         .where(AIUsageLog.created_at >= month_start_utc, AIUsageLog.purpose != "email_parsing")
@@ -2030,7 +2076,9 @@ async def get_dashboard_summary(
     except Exception:
         pass
 
-    ai_cost_month_usd = round(float(claude_cost or 0) + float(openai_cost or 0), 2)
+    _oa_tok, oa_res_cost, _oa_cnt = await _logged_openai_resume_usage(db, month_start_utc)
+    parsing_cost = max(0.0, float(openai_cost or 0) - oa_res_cost) if openai_cost else 0.0
+    ai_cost_month_usd = round(float(claude_cost or 0) + parsing_cost, 2)
 
     # 7. Classifier Health
     unclassified_count = (await db.execute(
