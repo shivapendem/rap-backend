@@ -2,10 +2,12 @@ from typing import Optional
 from datetime import datetime, timezone, timedelta
 import logging
 import math
+import os
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, or_, and_, exists, text
+from sqlalchemy import func, or_, and_, exists, text, case, cast, literal, Text, BigInteger, any_, bindparam
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import aliased
@@ -150,6 +152,85 @@ def _normalize_ws_col(col):
     )
 
 
+# ---------------------------------------------------------------------------
+# SAME-JOB COPIES ("the same requirement shows 3-4 times in Pending
+# Applications"). One vendor email that reaches several of our Gmail
+# accounts is saved once PER account when those accounts are private (a
+# private copy is only compared with public rows and its own account's
+# rows, never with another private account), and a public copy processed
+# after the private ones is saved as well. Every copy is a real requirement
+# row with its own matches, and this list shows one card per requirement --
+# so the same job appeared once per copy.
+#
+# Fix, applied only when the list is read (nothing is changed or deleted;
+# every copy stays saved and applyable): on the Pending and Not Eligible
+# tabs each consultant sees one card per job. Among the copies the viewer
+# can see, the PUBLIC copy is shown, otherwise the earliest. On the Pending
+# tab a job the consultant already applied for or rejected on ANY copy stays
+# out of Pending, so applying through one copy never makes the job reappear
+# through another. "Same job" = same vendor email + role + JD hash + 7-day
+# window -- the identity dedup.py uses for its own duplicate key.
+# Rejected, Applied and All Applications are left exactly as before.
+# Set COLLAPSE_SAME_JOB_COPIES=0 in the environment to switch it off.
+# ---------------------------------------------------------------------------
+COLLAPSE_SAME_JOB_COPIES = os.getenv("COLLAPSE_SAME_JOB_COPIES", "1").strip().lower() not in ("0", "false", "no", "off")
+# Copies of one email are matched within minutes of each other; a few extra
+# days of look-back for the "already decided" check is plenty.
+_COLLAPSE_LOOKBACK_EXTRA_DAYS = 3
+
+
+def _same_job_key():
+    """One text value identifying 'the same job' across copies."""
+    return func.concat_ws(
+        "|",
+        # No JD hash -> the row can never be grouped with another one.
+        func.coalesce(Requirement.jd_hash, literal("id:") + cast(Requirement.id, Text)),
+        func.lower(func.trim(func.coalesce(Requirement.vendor_email, ""))),
+        func.lower(func.trim(Requirement.role)),
+        # Same 7-day bucket as dedup.py's _dedup_time_bucket (days since
+        # epoch // 7), so a genuine re-post weeks later is never merged.
+        cast(func.coalesce(func.floor(func.extract("epoch", Requirement.received_date) / 604800.0), -1), Text),
+    )
+
+
+async def _received_accounts_for(db, req_ids, modes):
+    """For each requirement id, the Gmail accounts that received a copy of the
+    same job (same vendor email + role + JD hash + 7-day window), earliest copy
+    first, as [{"email", "mode"}]. Admin display only -- lets the single card /
+    row that is shown say which mailboxes it came from."""
+    from sqlalchemy.orm import aliased as _aliased
+    a = _aliased(Requirement)
+    b = _aliased(Requirement)
+
+    def _bucket(t):
+        return func.coalesce(func.floor(func.extract("epoch", t.received_date) / 604800.0), -1)
+
+    stmt = (
+        select(a.id, b.id, b.account_email, b.mode)
+        .select_from(a)
+        .join(b, and_(
+            b.jd_hash == a.jd_hash,
+            func.lower(func.trim(func.coalesce(b.vendor_email, ""))) == func.lower(func.trim(func.coalesce(a.vendor_email, ""))),
+            func.lower(func.trim(b.role)) == func.lower(func.trim(a.role)),
+            _bucket(b) == _bucket(a),
+        ))
+        .where(a.id.in_(list(req_ids)))
+        .order_by(a.id, b.id)
+    )
+    out = {}
+    seen = {}
+    for rid, _bid, acc, row_mode in (await db.execute(stmt)).all():
+        email = (acc or "").strip()
+        if not email:
+            continue
+        key = email.lower()
+        if key in seen.setdefault(rid, set()):
+            continue
+        seen[rid].add(key)
+        out.setdefault(rid, []).append({"email": email, "mode": effective_mode(row_mode, acc, modes)})
+    return out
+
+
 # Pending / Rejected / Not Eligible tabs only list matches from the last N days.
 PENDING_WINDOW_DAYS = 4
 
@@ -268,7 +349,7 @@ async def get_pending_matches(
     has_sent_app = Application.id.is_not(None)
     no_sent_app = Application.id.is_(None)
 
-    def _base_stmt(select_clause):
+    def _base_stmt(select_clause, with_status=True):
         stmt = (
             select_clause
             .join(Requirement, RequirementConsultantMatch.requirement_id == Requirement.id)
@@ -287,7 +368,7 @@ async def get_pending_matches(
                 User.is_authorized == True,
             )
         )
-        if not show_all_statuses:
+        if not show_all_statuses and with_status:
             if target_status in ("MATCHING", "NOT_ELIGIBLE"):
                 stmt = stmt.where(RequirementConsultantMatch.status == target_status, no_sent_app)
                 # Pending and Not Eligible show only matches from the last
@@ -340,6 +421,59 @@ async def get_pending_matches(
             )
         return stmt
 
+    # ---- same-job copy collapse (see COLLAPSE_SAME_JOB_COPIES) -------------
+    # Postgres only (extract(epoch ...)); anything else behaves exactly as before.
+    collapse_copies = (
+        COLLAPSE_SAME_JOB_COPIES
+        and not show_all_statuses
+        and target_status in ("MATCHING", "NOT_ELIGIBLE")
+        and db.get_bind().dialect.name == "postgresql"
+    )
+    collapse_lookback = datetime.now(timezone.utc) - timedelta(
+        days=PENDING_WINDOW_DAYS + _COLLAPSE_LOOKBACK_EXTRA_DAYS
+    )
+
+    def _collapsed(cols):
+        """The normal filtered rows (_base_stmt) with each consultant's copies of
+        the same job ranked, then only the rank-1 copy kept. The window sees the
+        rows BEFORE the status filter, ranking a copy the consultant already
+        applied for first, then one they rejected, then a normal pending one (a
+        not-eligible copy last), then the public copy, then the
+        earliest -- so a decision made on any copy keeps the job out of Pending
+        instead of letting another copy re-appear. The status / time filters are
+        applied after the ranking. Window and filter sit in ONE query block (no
+        join to a second derived table), so the planner cannot pick a per-row
+        re-scan of the window."""
+        rn = func.row_number().over(
+            partition_by=[RequirementConsultantMatch.consultant_id, _same_job_key()],
+            order_by=[
+                case(
+                    (has_sent_app, 0),
+                    (RequirementConsultantMatch.status == "APPLIED", 0),
+                    (RequirementConsultantMatch.status == "REJECTED", 1),
+                    (RequirementConsultantMatch.status == "NOT_ELIGIBLE", 3),
+                    else_=2,
+                ),
+                case((public_clause(Requirement.mode, Requirement.account_email, _modes), 0), else_=1),
+                Requirement.id.asc(),
+                RequirementConsultantMatch.id.asc(),
+            ],
+        )
+        sq = _base_stmt(select(
+            *cols,
+            RequirementConsultantMatch.status.label("_st"),
+            has_sent_app.label("_app"),
+            RequirementConsultantMatch.created_at.label("_ca"),
+            rn.label("_rn"),
+        ), with_status=False).where(RequirementConsultantMatch.created_at >= collapse_lookback).subquery()
+        conds = [
+            sq.c._rn == 1,
+            sq.c._st == target_status,
+            sq.c._app.is_(False),
+            sq.c._ca >= pending_cutoff,
+        ]
+        return sq, conds
+
     # PAGINATION BY REQUIREMENT ("pagination shows fewer than 100"): a page
     # used to be 100 match ROWS, which the UI then folded into requirement
     # cards -- so a page showed far fewer than 100 cards, a requirement's
@@ -351,21 +485,42 @@ async def get_pending_matches(
     # filters (newest match first) and page over THAT list. count(*) over()
     # runs after GROUP BY, so it is the number of requirements; the summed
     # per-group row counts give the number of match rows.
-    rank_stmt = _base_stmt(select(
-        RequirementConsultantMatch.requirement_id.label("rid"),
-        func.max(RequirementConsultantMatch.created_at).label("latest"),
-        func.count().over().label("_total_reqs"),
-        func.sum(func.count(RequirementConsultantMatch.id)).over().label("_total_rows"),
-    ))
-    rank_stmt = (
-        rank_stmt.group_by(RequirementConsultantMatch.requirement_id)
-        .order_by(
-            func.max(RequirementConsultantMatch.created_at).desc(),
-            RequirementConsultantMatch.requirement_id.desc(),
+    if collapse_copies:
+        _sq, _conds = _collapsed([
+            RequirementConsultantMatch.requirement_id.label("rid"),
+            RequirementConsultantMatch.created_at.label("created_at"),
+            RequirementConsultantMatch.id.label("mid"),
+        ])
+        rank_stmt = (
+            select(
+                _sq.c.rid,
+                func.max(_sq.c.created_at).label("latest"),
+                func.count().over().label("_total_reqs"),
+                func.sum(func.count(_sq.c.mid)).over().label("_total_rows"),
+                func.array_agg(_sq.c.mid).label("_mids"),
+            )
+            .where(*_conds)
+            .group_by(_sq.c.rid)
+            .order_by(func.max(_sq.c.created_at).desc(), _sq.c.rid.desc())
+            .offset((page - 1) * pageSize)
+            .limit(pageSize)
         )
-        .offset((page - 1) * pageSize)
-        .limit(pageSize)
-    )
+    else:
+        rank_stmt = _base_stmt(select(
+            RequirementConsultantMatch.requirement_id.label("rid"),
+            func.max(RequirementConsultantMatch.created_at).label("latest"),
+            func.count().over().label("_total_reqs"),
+            func.sum(func.count(RequirementConsultantMatch.id)).over().label("_total_rows"),
+        ))
+        rank_stmt = (
+            rank_stmt.group_by(RequirementConsultantMatch.requirement_id)
+            .order_by(
+                func.max(RequirementConsultantMatch.created_at).desc(),
+                RequirementConsultantMatch.requirement_id.desc(),
+            )
+            .offset((page - 1) * pageSize)
+            .limit(pageSize)
+        )
     rank_rows = (await db.execute(rank_stmt)).mappings().all()
 
     if rank_rows:
@@ -373,10 +528,17 @@ async def get_pending_matches(
         total_rows = int(rank_rows[0]["_total_rows"] or 0)
     elif page > 1:
         # Page past the end: no rows to read the totals from, so count them.
-        count_stmt = _base_stmt(select(
-            func.count(func.distinct(RequirementConsultantMatch.requirement_id)),
-            func.count(RequirementConsultantMatch.id),
-        ).select_from(RequirementConsultantMatch))
+        if collapse_copies:
+            _csq, _cconds = _collapsed([
+                RequirementConsultantMatch.requirement_id.label("rid"),
+                RequirementConsultantMatch.id.label("mid"),
+            ])
+            count_stmt = select(func.count(func.distinct(_csq.c.rid)), func.count(_csq.c.mid)).where(*_cconds)
+        else:
+            count_stmt = _base_stmt(select(
+                func.count(func.distinct(RequirementConsultantMatch.requirement_id)),
+                func.count(RequirementConsultantMatch.id),
+            ).select_from(RequirementConsultantMatch))
         c_reqs, c_rows = (await db.execute(count_stmt)).one()
         total_count, total_rows = int(c_reqs or 0), int(c_rows or 0)
     else:
@@ -409,6 +571,13 @@ async def get_pending_matches(
             RequirementConsultantMatch.updated_at,
             has_sent_app.label("has_sent_application"),
         )).where(RequirementConsultantMatch.requirement_id.in_(page_req_ids))
+        if collapse_copies:
+            # Only the copies the rank step kept (one array parameter, so the
+            # driver's bind-parameter limit can never be hit).
+            _keep_mids = [m for r in rank_rows for m in (r["_mids"] or [])]
+            stmt = stmt.where(
+                RequirementConsultantMatch.id == any_(bindparam("keep_mids", _keep_mids, type_=ARRAY(BigInteger)))
+            )
         rows = list((await db.execute(stmt)).mappings().all())
         # Keep each requirement's rows together, in page order, best score first.
         rows.sort(key=lambda r: (
@@ -442,6 +611,10 @@ async def get_pending_matches(
             match_totals[c_row.requirement_id] = c_row.match_total
             rejected_totals[c_row.requirement_id] = c_row.rejected_total
 
+    # Admin only: which Gmail accounts received a copy of each job shown.
+    admin_accounts = collapse_copies and current_user.role == "ADMIN" and bool(page_req_ids)
+    received_by_req = await _received_accounts_for(db, page_req_ids, _modes) if admin_accounts else {}
+
     output = [
         {
             "id": row["id"],
@@ -468,6 +641,7 @@ async def get_pending_matches(
             "updated_at": row["updated_at"],
             "requirement_match_total": match_totals.get(row["requirement_id"], 0),
             "requirement_rejected_total": rejected_totals.get(row["requirement_id"], 0),
+            **({"received_accounts": received_by_req.get(row["requirement_id"], [])} if admin_accounts else {}),
         }
         for row in rows
     ]
