@@ -162,6 +162,11 @@ class AppliedUnmatchedDetail(BaseModel):
     applied_by: Optional[str] = None
 
 
+class ReceivedAccount(BaseModel):
+    email: str
+    mode: str = "public"
+
+
 class RequirementResponse(BaseModel):
     model_config = {"from_attributes": True}
     id: int
@@ -184,6 +189,9 @@ class RequirementResponse(BaseModel):
     raw_email_id: Optional[int] = None
     account_email: Optional[str] = None
     mode: Optional[str] = "public"
+    # Admin only: every Gmail account that received a copy of this job (the
+    # copies are shown as one row). Empty for everyone else.
+    received_accounts: List[ReceivedAccount] = []
     # Names of consultants matched to this requirement — scoped to the
     # caller's own roster for RECRUITER, all consultants for ADMIN, and
     # left empty for CONSULTANT (not relevant/exposed on this shared
@@ -1067,6 +1075,45 @@ def _serialize_requirement(r: Requirement, modes=None) -> RequirementResponse:
     return resp
 
 
+
+async def _received_accounts_for(db, req_ids, modes):
+    """For each requirement id, the Gmail accounts that received a copy of the
+    same job (same vendor email + role + JD hash + 7-day window), earliest copy
+    first, as [{"email", "mode"}]. Admin display only -- lets the single card /
+    row that is shown say which mailboxes it came from."""
+    from sqlalchemy.orm import aliased as _aliased
+    a = _aliased(Requirement)
+    b = _aliased(Requirement)
+
+    def _bucket(t):
+        return func.coalesce(func.floor(func.extract("epoch", t.received_date) / 604800.0), -1)
+
+    stmt = (
+        select(a.id, b.id, b.account_email, b.mode)
+        .select_from(a)
+        .join(b, and_(
+            b.jd_hash == a.jd_hash,
+            func.lower(func.trim(func.coalesce(b.vendor_email, ""))) == func.lower(func.trim(func.coalesce(a.vendor_email, ""))),
+            func.lower(func.trim(b.role)) == func.lower(func.trim(a.role)),
+            _bucket(b) == _bucket(a),
+        ))
+        .where(a.id.in_(list(req_ids)))
+        .order_by(a.id, b.id)
+    )
+    out = {}
+    seen = {}
+    for rid, _bid, acc, row_mode in (await db.execute(stmt)).all():
+        email = (acc or "").strip()
+        if not email:
+            continue
+        key = email.lower()
+        if key in seen.setdefault(rid, set()):
+            continue
+        seen[rid].add(key)
+        out.setdefault(rid, []).append({"email": email, "mode": effective_mode(row_mode, acc, modes)})
+    return out
+
+
 @app.get("/api/requirements", response_model=PaginatedRequirements)
 async def get_requirements(
     page: int = 1,
@@ -1378,6 +1425,42 @@ async def get_requirements(
         except ValueError:
             raise HTTPException(status_code=422, detail="Invalid date_to format")
 
+    # SAME-JOB COPIES: one vendor email received by several of our Gmail
+    # accounts is saved once per private account (and again for a public
+    # account processed later), so the same job was listed 3-4 times. Show
+    # each job once: among the rows that already pass every filter above
+    # (so a job can never vanish because its other copy is filtered out),
+    # keep the copy that has a sent application, else the PUBLIC copy, else
+    # the earliest. Same job = vendor email + role + JD hash + same 7-day
+    # window (dedup.py's own identity). Display only -- no row is changed
+    # or deleted. Postgres only; COLLAPSE_SAME_JOB_COPIES=0 switches it off.
+    _collapse_on = (
+        os.getenv("COLLAPSE_SAME_JOB_COPIES", "1").strip().lower() not in ("0", "false", "no", "off")
+        and db.get_bind().dialect.name == "postgresql"
+    )
+    if _collapse_on:
+        from sqlalchemy import cast as _cast, literal as _literal, Text as _Text, exists as _exists, BigInteger as _BigInt, any_ as _any, bindparam as _bindparam
+        from sqlalchemy.dialects.postgresql import ARRAY as _ARRAY
+        _cmodes = await load_account_modes(db)
+        _crn = func.row_number().over(
+            partition_by=[
+                func.coalesce(Requirement.jd_hash, _literal("id:") + _cast(Requirement.id, _Text)),
+                func.lower(func.trim(func.coalesce(Requirement.vendor_email, ""))),
+                func.lower(func.trim(Requirement.role)),
+                func.coalesce(func.floor(func.extract("epoch", Requirement.received_date) / 604800.0), -1),
+            ],
+            order_by=[
+                case((_exists().where(Application.requirement_id == Requirement.id, Application.status == "SENT"), 0), else_=1),
+                case((public_clause(Requirement.mode, Requirement.account_email, _cmodes), 0), else_=1),
+                Requirement.id.asc(),
+            ],
+        )
+        _cranked = query.with_only_columns(Requirement.id.label("rid"), _crn.label("rn")).subquery()
+        # Two steps (ids first, then ANY(array)) so the planner can never
+        # turn the window into a per-row subquery.
+        _keep_ids = [r[0] for r in (await db.execute(select(_cranked.c.rid).where(_cranked.c.rn == 1))).all()]
+        query = query.where(Requirement.id == _any(_bindparam("collapsed_ids", _keep_ids, type_=_ARRAY(_BigInt))))
+
     count_query = select(func.count()).select_from(query.subquery())
     total = (await db.execute(count_query)).scalar_one()
 
@@ -1403,6 +1486,10 @@ async def get_requirements(
         )).all()}
         for r in reqs:
             r.new_match = r.id in _flag_ids
+    if _collapse_on and current_user.role == "ADMIN" and reqs:
+        _acc_map = await _received_accounts_for(db, [r.id for r in reqs], await load_account_modes(db))
+        for r in reqs:
+            r.received_accounts = _acc_map.get(r.id, [])
     total_pages = math.ceil(total / page_size) if page_size > 0 else 0
 
     # Batch-load matched consultant names for this page in one query
