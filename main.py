@@ -1076,11 +1076,33 @@ def _serialize_requirement(r: Requirement, modes=None) -> RequirementResponse:
 
 
 
-async def _received_accounts_for(db, req_ids, modes):
+async def _own_mailboxes(db, user):
+    """Private mailboxes a non-admin may see in a requirement's To list: their own
+    email, plus (consultant) their assigned / sales recruiters -- the same
+    scope that already decides which private requirements they can open."""
+    emails = {(user.email or "").lower().strip()}
+    if user.role == "CONSULTANT":
+        cons = (await db.execute(select(Consultant).where(Consultant.user_id == user.id))).scalars().first()
+        if cons:
+            rows = await db.execute(
+                select(User.email).join(RecruiterConsultant, RecruiterConsultant.recruiter_id == User.id)
+                .where(RecruiterConsultant.consultant_id == cons.id, RecruiterConsultant.is_active == True)
+            )
+            emails |= {r[0].lower().strip() for r in rows.all() if r[0]}
+            if cons.sales_recruiter_user_id:
+                sr = (await db.execute(select(User.email).where(User.id == cons.sales_recruiter_user_id))).scalar_one_or_none()
+                if sr:
+                    emails.add(sr.lower().strip())
+    emails.discard("")
+    return emails
+
+
+async def _received_accounts_for(db, req_ids, modes, allowed_private=None):
     """For each requirement id, the Gmail accounts that received a copy of the
     same job (same vendor email + role + JD hash + 7-day window), earliest copy
-    first, as [{"email", "mode"}]. Admin display only -- lets the single card /
-    row that is shown say which mailboxes it came from."""
+    first, as [{"email", "mode"}]. Lets the single card / row that is shown say
+    which mailboxes it came from. allowed_private=None (admin) lists every
+    account; otherwise private accounts outside that set are left out."""
     from sqlalchemy.orm import aliased as _aliased
     a = _aliased(Requirement)
     b = _aliased(Requirement)
@@ -1109,8 +1131,11 @@ async def _received_accounts_for(db, req_ids, modes):
         key = email.lower()
         if key in seen.setdefault(rid, set()):
             continue
+        _m = effective_mode(row_mode, acc, modes)
+        if allowed_private is not None and _m == "private" and key not in allowed_private:
+            continue
         seen[rid].add(key)
-        out.setdefault(rid, []).append({"email": email, "mode": effective_mode(row_mode, acc, modes)})
+        out.setdefault(rid, []).append({"email": email, "mode": _m})
     return out
 
 
@@ -1486,8 +1511,11 @@ async def get_requirements(
         )).all()}
         for r in reqs:
             r.new_match = r.id in _flag_ids
-    if _collapse_on and current_user.role == "ADMIN" and reqs:
-        _acc_map = await _received_accounts_for(db, [r.id for r in reqs], await load_account_modes(db))
+    if _collapse_on and reqs:
+        _acc_map = await _received_accounts_for(
+            db, [r.id for r in reqs], await load_account_modes(db),
+            None if current_user.role == "ADMIN" else await _own_mailboxes(db, current_user),
+        )
         for r in reqs:
             r.received_accounts = _acc_map.get(r.id, [])
     total_pages = math.ceil(total / page_size) if page_size > 0 else 0
