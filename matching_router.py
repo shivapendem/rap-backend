@@ -193,7 +193,7 @@ def _same_job_key():
     )
 
 
-async def _received_accounts_for(db, req_ids, modes):
+async def _received_accounts_for(db, req_ids, modes, allowed_private=None):
     """For each requirement id, the Gmail accounts that received a copy of the
     same job (same vendor email + role + JD hash + 7-day window), earliest copy
     first, as [{"email", "mode"}]. Admin display only -- lets the single card /
@@ -226,8 +226,11 @@ async def _received_accounts_for(db, req_ids, modes):
         key = email.lower()
         if key in seen.setdefault(rid, set()):
             continue
+        _m = effective_mode(row_mode, acc, modes)
+        if allowed_private is not None and _m == "private" and key not in allowed_private:
+            continue
         seen[rid].add(key)
-        out.setdefault(rid, []).append({"email": email, "mode": effective_mode(row_mode, acc, modes)})
+        out.setdefault(rid, []).append({"email": email, "mode": _m})
     return out
 
 
@@ -611,9 +614,17 @@ async def get_pending_matches(
             match_totals[c_row.requirement_id] = c_row.match_total
             rejected_totals[c_row.requirement_id] = c_row.rejected_total
 
-    # Admin only: which Gmail accounts received a copy of each job shown.
-    admin_accounts = collapse_copies and current_user.role == "ADMIN" and bool(page_req_ids)
-    received_by_req = await _received_accounts_for(db, page_req_ids, _modes) if admin_accounts else {}
+    # Which Gmail accounts received a copy of each job shown. Admin sees all;
+    # recruiter / consultant only public ones plus the private mailboxes they
+    # are already allowed to see (their own / assigned recruiters').
+    admin_accounts = collapse_copies and bool(page_req_ids)
+    if current_user.role == "ADMIN":
+        _allowed_priv = None
+    elif current_user.role == "CONSULTANT":
+        _allowed_priv = set(consultant_allowed_emails or [])
+    else:
+        _allowed_priv = {(current_user.email or "").lower().strip()}
+    received_by_req = await _received_accounts_for(db, page_req_ids, _modes, _allowed_priv) if admin_accounts else {}
 
     output = [
         {
