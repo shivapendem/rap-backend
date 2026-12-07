@@ -1463,8 +1463,14 @@ async def get_requirements(
         and db.get_bind().dialect.name == "postgresql"
     )
     if _collapse_on:
-        from sqlalchemy import cast as _cast, literal as _literal, Text as _Text, exists as _exists
+        from sqlalchemy import cast as _cast, literal as _literal, Text as _Text
         _cmodes = await load_account_modes(db)
+        _sent_reqs = (
+            select(Application.requirement_id.label("sent_req_id"))
+            .where(Application.status == "SENT", Application.requirement_id.isnot(None))
+            .distinct()
+            .cte("sent_reqs")
+        )
         _crn = func.row_number().over(
             partition_by=[
                 func.coalesce(Requirement.jd_hash, _literal("id:") + _cast(Requirement.id, _Text)),
@@ -1473,12 +1479,16 @@ async def get_requirements(
                 func.coalesce(func.floor(func.extract("epoch", Requirement.received_date) / 604800.0), -1),
             ],
             order_by=[
-                case((_exists().where(Application.requirement_id == Requirement.id, Application.status == "SENT"), 0), else_=1),
+                case((_sent_reqs.c.sent_req_id.isnot(None), 0), else_=1),
                 case((public_clause(Requirement.mode, Requirement.account_email, _cmodes), 0), else_=1),
                 Requirement.id.asc(),
             ],
         )
-        _cranked = query.with_only_columns(Requirement.id.label("rid"), _crn.label("rn")).cte("collapsed_ranked")
+        _cranked = (
+            query.outerjoin(_sent_reqs, Requirement.id == _sent_reqs.c.sent_req_id)
+            .with_only_columns(Requirement.id.label("rid"), _crn.label("rn"))
+            .cte("collapsed_ranked")
+        )
         base_select = select(Requirement).join(_cranked, Requirement.id == _cranked.c.rid).where(_cranked.c.rn == 1)
     else:
         base_select = query
