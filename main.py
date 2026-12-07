@@ -906,13 +906,15 @@ async def google_login(
             algorithms=["RS256"],
             audience=client_id,
             issuer=["https://accounts.google.com", "accounts.google.com"],
+            leeway=30,
         )
     except jwt.PyJWKClientConnectionError:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Unable to verify Google id_token signature at this time",
         )
-    except jwt.PyJWTError:
+    except jwt.PyJWTError as exc:
+        logger.warning(f"[google-login] id_token verification failed: {exc!r}")
         raise HTTPException(status_code=401, detail="Invalid Google id_token")
 
     if decoded.get("email_verified") is False:
