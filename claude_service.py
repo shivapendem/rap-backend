@@ -500,6 +500,13 @@ def _bold_terms(text: str, terms: list[str]) -> str:
     return text
 
 
+def _skill_in_text(skill: str, text_lower: str) -> bool:
+    s = (skill or "").strip().lower()
+    if not s or not text_lower:
+        return False
+    return bool(re.search(r"(?<![a-z0-9])" + re.escape(s) + r"(?![a-z0-9+#])", text_lower))
+
+
 def _tailor_experience_for_jd(experience: list, real_skills: list, job_description: str) -> list:
     """Bolds JD-matching skill mentions inside each existing bullet, and
     — for JD-matching skills the candidate genuinely has but that aren't
@@ -511,7 +518,7 @@ def _tailor_experience_for_jd(experience: list, real_skills: list, job_descripti
     if not experience:
         return experience
     jd_lower = (job_description or "").lower()
-    overlapping = [s for s in (real_skills or []) if s and s.lower() in jd_lower]
+    overlapping = [s for s in (real_skills or []) if s and _skill_in_text(s, jd_lower)]
     if not overlapping:
         return experience
 
@@ -520,7 +527,7 @@ def _tailor_experience_for_jd(experience: list, real_skills: list, job_descripti
         for bullet in exp.get("bullets", []):
             b_lower = str(bullet).lower()
             for skill in overlapping:
-                if skill.lower() in b_lower:
+                if _skill_in_text(skill, b_lower):
                     already_mentioned.add(skill)
 
     tailored = []
@@ -549,7 +556,7 @@ def _match_skills_against_jd(real_skills: list, job_description: str) -> tuple[l
     don't have.
     """
     jd_lower = (job_description or "").lower()
-    exact = [s for s in real_skills if s and s.lower() in jd_lower]
+    exact = [s for s in real_skills if s and _skill_in_text(s, jd_lower)]
 
     related: list = []
     try:
@@ -560,7 +567,7 @@ def _match_skills_against_jd(real_skills: list, job_description: str) -> tuple[l
                 continue
             skill_lower = skill.lower()
             for canonical, aliases in SKILL_ALIASES.items():
-                if canonical in jd_canonical and any(alias in skill_lower for alias in aliases):
+                if canonical in jd_canonical and any(_skill_in_text(alias, skill_lower) for alias in aliases):
                     related.append(skill)
                     break
     except Exception:
@@ -835,7 +842,11 @@ def generate_template_values(resume_info: dict, job_description: str) -> tuple[d
 
     try:
         from anthropic import Anthropic
-        client = Anthropic(api_key=api_key)
+        client = Anthropic(
+            api_key=api_key,
+            timeout=float(os.getenv("ANTHROPIC_TIMEOUT", "60")),
+            max_retries=1,
+        )
         
         system_prompt = """You are an expert resume writer. You are given a candidate's profile and a job description.
 Your task is to output a small JSON object containing tailored values for a resume template.

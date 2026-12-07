@@ -1,4 +1,4 @@
-﻿venv/
+venv/
 __pycache__/
 *.pyc
 test.db
@@ -10,3 +10,5 @@ myenv/
 
 .env
 service-account-key.json
+abc.txt
+uploads/

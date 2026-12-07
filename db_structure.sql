@@ -761,7 +761,6 @@ ALTER SEQUENCE public.generated_resumes_id_seq OWNED BY public.generated_resumes
 ALTER SEQUENCE public.gmail_accounts_id_seq OWNED BY public.gmail_accounts.id;
 ALTER SEQUENCE public.gmail_emails_id_seq OWNED BY public.gmail_emails.id;
 ALTER SEQUENCE public.gmail_sync_logs_id_seq OWNED BY public.gmail_sync_logs.id;
-ALTER SEQUENCE public.job_matches_id_seq OWNED BY public.job_matches.id;
 ALTER SEQUENCE public.job_postings_id_seq OWNED BY public.job_postings.id;
 ALTER SEQUENCE public.job_updates_id_seq OWNED BY public.job_updates.id;
 ALTER SEQUENCE public.manual_review_queue_id_seq OWNED BY public.manual_review_queue.id;
@@ -783,77 +782,77 @@ ALTER SEQUENCE public.users_id_seq OWNED BY public.users.id;
 -- 4. FOREIGN KEY CONSTRAINTS
 -- -----------------------------------------------------------------------------
 -- Foreign keys for public.applications
-ALTER TABLE ONLY public.applications ADD CONSTRAINT applications_consultant_id_fkey FOREIGN KEY (consultant_id) REFERENCES consultants(id) ON DELETE CASCADE;
-ALTER TABLE ONLY public.applications ADD CONSTRAINT applications_generated_resume_id_fkey FOREIGN KEY (generated_resume_id) REFERENCES generated_resumes(id) ON DELETE SET NULL;
-ALTER TABLE ONLY public.applications ADD CONSTRAINT applications_requirement_id_fkey FOREIGN KEY (requirement_id) REFERENCES requirements(id) ON DELETE CASCADE;
-ALTER TABLE ONLY public.applications ADD CONSTRAINT fk_applications_job_match_id FOREIGN KEY (job_match_id) REFERENCES job_matches(id) ON DELETE SET NULL;
+DO $$ BEGIN ALTER TABLE ONLY public.applications ADD CONSTRAINT applications_consultant_id_fkey FOREIGN KEY (consultant_id) REFERENCES consultants(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN ALTER TABLE ONLY public.applications ADD CONSTRAINT applications_generated_resume_id_fkey FOREIGN KEY (generated_resume_id) REFERENCES generated_resumes(id) ON DELETE SET NULL; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN ALTER TABLE ONLY public.applications ADD CONSTRAINT applications_requirement_id_fkey FOREIGN KEY (requirement_id) REFERENCES requirements(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN ALTER TABLE ONLY public.applications ADD CONSTRAINT fk_applications_job_match_id FOREIGN KEY (job_match_id) REFERENCES job_matches(id) ON DELETE SET NULL; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- Foreign keys for public.consultant_email_tokens
-ALTER TABLE ONLY public.consultant_email_tokens ADD CONSTRAINT consultant_email_tokens_consultant_id_fkey FOREIGN KEY (consultant_id) REFERENCES consultants(id) ON DELETE CASCADE;
+DO $$ BEGIN ALTER TABLE ONLY public.consultant_email_tokens ADD CONSTRAINT consultant_email_tokens_consultant_id_fkey FOREIGN KEY (consultant_id) REFERENCES consultants(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- Foreign keys for public.consultant_experience
-ALTER TABLE ONLY public.consultant_experience ADD CONSTRAINT consultant_experience_consultant_id_fkey FOREIGN KEY (consultant_id) REFERENCES consultants(id) ON DELETE CASCADE;
+DO $$ BEGIN ALTER TABLE ONLY public.consultant_experience ADD CONSTRAINT consultant_experience_consultant_id_fkey FOREIGN KEY (consultant_id) REFERENCES consultants(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- Foreign keys for public.email_queue
-ALTER TABLE ONLY public.email_queue ADD CONSTRAINT email_queue_consultant_id_fkey FOREIGN KEY (consultant_id) REFERENCES consultants(id) ON DELETE CASCADE;
-ALTER TABLE ONLY public.email_queue ADD CONSTRAINT email_queue_requirement_id_fkey FOREIGN KEY (requirement_id) REFERENCES requirements(id) ON DELETE SET NULL;
-ALTER TABLE ONLY public.email_queue ADD CONSTRAINT email_queue_sent_by_user_id_fkey FOREIGN KEY (sent_by_user_id) REFERENCES users(id) ON DELETE SET NULL;
+DO $$ BEGIN ALTER TABLE ONLY public.email_queue ADD CONSTRAINT email_queue_consultant_id_fkey FOREIGN KEY (consultant_id) REFERENCES consultants(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN ALTER TABLE ONLY public.email_queue ADD CONSTRAINT email_queue_requirement_id_fkey FOREIGN KEY (requirement_id) REFERENCES requirements(id) ON DELETE SET NULL; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN ALTER TABLE ONLY public.email_queue ADD CONSTRAINT email_queue_sent_by_user_id_fkey FOREIGN KEY (sent_by_user_id) REFERENCES users(id) ON DELETE SET NULL; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- Foreign keys for public.feedback
-ALTER TABLE ONLY public.feedback ADD CONSTRAINT feedback_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL;
+DO $$ BEGIN ALTER TABLE ONLY public.feedback ADD CONSTRAINT feedback_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- Foreign keys for public.feedback_image
-ALTER TABLE ONLY public.feedback_image ADD CONSTRAINT feedback_image_feedback_id_fkey FOREIGN KEY (feedback_id) REFERENCES feedback(id) ON DELETE CASCADE;
+DO $$ BEGIN ALTER TABLE ONLY public.feedback_image ADD CONSTRAINT feedback_image_feedback_id_fkey FOREIGN KEY (feedback_id) REFERENCES feedback(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- Foreign keys for public.generated_resumes
-ALTER TABLE ONLY public.generated_resumes ADD CONSTRAINT generated_resumes_consultant_id_fkey FOREIGN KEY (consultant_id) REFERENCES consultants(id) ON DELETE CASCADE;
-ALTER TABLE ONLY public.generated_resumes ADD CONSTRAINT generated_resumes_requirement_id_fkey FOREIGN KEY (requirement_id) REFERENCES requirements(id) ON DELETE CASCADE;
+DO $$ BEGIN ALTER TABLE ONLY public.generated_resumes ADD CONSTRAINT generated_resumes_consultant_id_fkey FOREIGN KEY (consultant_id) REFERENCES consultants(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN ALTER TABLE ONLY public.generated_resumes ADD CONSTRAINT generated_resumes_requirement_id_fkey FOREIGN KEY (requirement_id) REFERENCES requirements(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- Foreign keys for public.gmail_emails
-ALTER TABLE ONLY public.gmail_emails ADD CONSTRAINT fk_gmail_emails_job_posting FOREIGN KEY (job_posting_id) REFERENCES job_postings(id) ON DELETE SET NULL;
-ALTER TABLE ONLY public.gmail_emails ADD CONSTRAINT gmail_emails_account_id_fkey FOREIGN KEY (account_id) REFERENCES gmail_accounts(id) ON DELETE CASCADE;
+DO $$ BEGIN ALTER TABLE ONLY public.gmail_emails ADD CONSTRAINT fk_gmail_emails_job_posting FOREIGN KEY (job_posting_id) REFERENCES job_postings(id) ON DELETE SET NULL; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN ALTER TABLE ONLY public.gmail_emails ADD CONSTRAINT gmail_emails_account_id_fkey FOREIGN KEY (account_id) REFERENCES gmail_accounts(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- Foreign keys for public.gmail_sync_logs
-ALTER TABLE ONLY public.gmail_sync_logs ADD CONSTRAINT gmail_sync_logs_account_id_fkey FOREIGN KEY (account_id) REFERENCES gmail_accounts(id) ON DELETE CASCADE;
+DO $$ BEGIN ALTER TABLE ONLY public.gmail_sync_logs ADD CONSTRAINT gmail_sync_logs_account_id_fkey FOREIGN KEY (account_id) REFERENCES gmail_accounts(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- Foreign keys for public.job_matches
-ALTER TABLE ONLY public.job_matches ADD CONSTRAINT fk_job_matches_consultants FOREIGN KEY (consultant_id) REFERENCES consultants(id) ON DELETE CASCADE;
-ALTER TABLE ONLY public.job_matches ADD CONSTRAINT fk_job_matches_requirements FOREIGN KEY (requirement_id) REFERENCES requirements(id) ON DELETE CASCADE;
+DO $$ BEGIN ALTER TABLE ONLY public.job_matches ADD CONSTRAINT fk_job_matches_consultants FOREIGN KEY (consultant_id) REFERENCES consultants(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN ALTER TABLE ONLY public.job_matches ADD CONSTRAINT fk_job_matches_requirements FOREIGN KEY (requirement_id) REFERENCES requirements(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- Foreign keys for public.job_postings
-ALTER TABLE ONLY public.job_postings ADD CONSTRAINT job_postings_source_email_id_fkey FOREIGN KEY (source_email_id) REFERENCES gmail_emails(id) ON DELETE SET NULL;
+DO $$ BEGIN ALTER TABLE ONLY public.job_postings ADD CONSTRAINT job_postings_source_email_id_fkey FOREIGN KEY (source_email_id) REFERENCES gmail_emails(id) ON DELETE SET NULL; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- Foreign keys for public.job_updates
-ALTER TABLE ONLY public.job_updates ADD CONSTRAINT job_updates_application_id_fkey FOREIGN KEY (application_id) REFERENCES applications(id) ON DELETE CASCADE;
-ALTER TABLE ONLY public.job_updates ADD CONSTRAINT job_updates_email_id_fkey FOREIGN KEY (email_id) REFERENCES gmail_emails(id) ON DELETE SET NULL;
+DO $$ BEGIN ALTER TABLE ONLY public.job_updates ADD CONSTRAINT job_updates_application_id_fkey FOREIGN KEY (application_id) REFERENCES applications(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN ALTER TABLE ONLY public.job_updates ADD CONSTRAINT job_updates_email_id_fkey FOREIGN KEY (email_id) REFERENCES gmail_emails(id) ON DELETE SET NULL; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- Foreign keys for public.manual_review_queue
-ALTER TABLE ONLY public.manual_review_queue ADD CONSTRAINT manual_review_queue_error_id_fkey FOREIGN KEY (error_id) REFERENCES processing_errors(id);
+DO $$ BEGIN ALTER TABLE ONLY public.manual_review_queue ADD CONSTRAINT manual_review_queue_error_id_fkey FOREIGN KEY (error_id) REFERENCES processing_errors(id); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- Foreign keys for public.notifications
-ALTER TABLE ONLY public.notifications ADD CONSTRAINT notifications_consultant_id_fkey FOREIGN KEY (consultant_id) REFERENCES consultants(id) ON DELETE CASCADE;
-ALTER TABLE ONLY public.notifications ADD CONSTRAINT notifications_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE;
+DO $$ BEGIN ALTER TABLE ONLY public.notifications ADD CONSTRAINT notifications_consultant_id_fkey FOREIGN KEY (consultant_id) REFERENCES consultants(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN ALTER TABLE ONLY public.notifications ADD CONSTRAINT notifications_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- Foreign keys for public.recruiter_consultants
-ALTER TABLE ONLY public.recruiter_consultants ADD CONSTRAINT recruiter_consultants_consultant_id_fkey FOREIGN KEY (consultant_id) REFERENCES consultants(id) ON DELETE CASCADE;
-ALTER TABLE ONLY public.recruiter_consultants ADD CONSTRAINT recruiter_consultants_recruiter_id_fkey FOREIGN KEY (recruiter_id) REFERENCES users(id) ON DELETE CASCADE;
+DO $$ BEGIN ALTER TABLE ONLY public.recruiter_consultants ADD CONSTRAINT recruiter_consultants_consultant_id_fkey FOREIGN KEY (consultant_id) REFERENCES consultants(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN ALTER TABLE ONLY public.recruiter_consultants ADD CONSTRAINT recruiter_consultants_recruiter_id_fkey FOREIGN KEY (recruiter_id) REFERENCES users(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- Foreign keys for public.requirement_consultant_matches
-ALTER TABLE ONLY public.requirement_consultant_matches ADD CONSTRAINT requirement_consultant_matches_consultant_id_fkey FOREIGN KEY (consultant_id) REFERENCES consultants(id) ON DELETE CASCADE;
-ALTER TABLE ONLY public.requirement_consultant_matches ADD CONSTRAINT requirement_consultant_matches_requirement_id_fkey FOREIGN KEY (requirement_id) REFERENCES requirements(id) ON DELETE CASCADE;
+DO $$ BEGIN ALTER TABLE ONLY public.requirement_consultant_matches ADD CONSTRAINT requirement_consultant_matches_consultant_id_fkey FOREIGN KEY (consultant_id) REFERENCES consultants(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN ALTER TABLE ONLY public.requirement_consultant_matches ADD CONSTRAINT requirement_consultant_matches_requirement_id_fkey FOREIGN KEY (requirement_id) REFERENCES requirements(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- Foreign keys for public.requirements
-ALTER TABLE ONLY public.requirements ADD CONSTRAINT requirements_raw_email_id_fkey FOREIGN KEY (raw_email_id) REFERENCES gmail_emails(id) ON DELETE SET NULL;
+DO $$ BEGIN ALTER TABLE ONLY public.requirements ADD CONSTRAINT requirements_raw_email_id_fkey FOREIGN KEY (raw_email_id) REFERENCES gmail_emails(id) ON DELETE SET NULL; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- Foreign keys for public.resumes
-ALTER TABLE ONLY public.resumes ADD CONSTRAINT resumes_requirement_id_fkey FOREIGN KEY (requirement_id) REFERENCES requirements(id) ON DELETE SET NULL;
-ALTER TABLE ONLY public.resumes ADD CONSTRAINT resumes_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE;
+DO $$ BEGIN ALTER TABLE ONLY public.resumes ADD CONSTRAINT resumes_requirement_id_fkey FOREIGN KEY (requirement_id) REFERENCES requirements(id) ON DELETE SET NULL; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN ALTER TABLE ONLY public.resumes ADD CONSTRAINT resumes_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- Foreign keys for public.sync_logs
-ALTER TABLE ONLY public.sync_logs ADD CONSTRAINT sync_logs_account_id_fkey FOREIGN KEY (account_id) REFERENCES email_accounts(id) ON DELETE SET NULL;
+DO $$ BEGIN ALTER TABLE ONLY public.sync_logs ADD CONSTRAINT sync_logs_account_id_fkey FOREIGN KEY (account_id) REFERENCES email_accounts(id) ON DELETE SET NULL; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- Foreign keys for public.training_labels
-ALTER TABLE ONLY public.training_labels ADD CONSTRAINT training_labels_email_id_fkey FOREIGN KEY (email_id) REFERENCES gmail_emails(id) ON DELETE CASCADE;
+DO $$ BEGIN ALTER TABLE ONLY public.training_labels ADD CONSTRAINT training_labels_email_id_fkey FOREIGN KEY (email_id) REFERENCES gmail_emails(id) ON DELETE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- -----------------------------------------------------------------------------
 -- 5. TRIGGER FUNCTIONS
@@ -950,14 +949,19 @@ $function$;
 -- -----------------------------------------------------------------------------
 -- 6. TRIGGERS
 -- -----------------------------------------------------------------------------
+DROP TRIGGER IF EXISTS trg_rap_sync_consultant_gmail_connected ON public.consultant_email_tokens;
 CREATE TRIGGER trg_rap_sync_consultant_gmail_connected AFTER INSERT OR DELETE OR UPDATE ON public.consultant_email_tokens FOR EACH ROW EXECUTE FUNCTION rap_sync_consultant_gmail_connected();
 
+DROP TRIGGER IF EXISTS trg_rap_pause_gmail_on_consultant_inactive ON public.consultants;
 CREATE TRIGGER trg_rap_pause_gmail_on_consultant_inactive AFTER UPDATE OF status ON public.consultants FOR EACH ROW WHEN (((new.status = 'INACTIVE'::text) AND (old.status IS DISTINCT FROM new.status))) EXECUTE FUNCTION rap_pause_gmail_on_consultant_inactive();
 
+DROP TRIGGER IF EXISTS trg_gmail_accounts_updated ON public.gmail_accounts;
 CREATE TRIGGER trg_gmail_accounts_updated BEFORE UPDATE ON public.gmail_accounts FOR EACH ROW EXECUTE FUNCTION update_gmail_accounts_updated_at();
 
+DROP TRIGGER IF EXISTS trg_sync_gmail_account_mode ON public.gmail_accounts;
 CREATE TRIGGER trg_sync_gmail_account_mode AFTER UPDATE OF email ON public.gmail_accounts FOR EACH ROW WHEN (((old.email)::text IS DISTINCT FROM (new.email)::text)) EXECUTE FUNCTION fn_sync_gmail_account_mode();
 
+DROP TRIGGER IF EXISTS trg_rap_pause_gmail_on_user_deauthorized ON public.users;
 CREATE TRIGGER trg_rap_pause_gmail_on_user_deauthorized AFTER UPDATE OF is_authorized ON public.users FOR EACH ROW WHEN (((new.is_authorized = false) AND (old.is_authorized IS DISTINCT FROM new.is_authorized))) EXECUTE FUNCTION rap_pause_gmail_on_user_deauthorized();
 
 -- -----------------------------------------------------------------------------

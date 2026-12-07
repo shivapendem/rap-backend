@@ -4,6 +4,7 @@
 # Builds configurable email body for application emails
 # ---------------------------------------------------------------------------
 
+import os
 from typing import Optional
 
 
@@ -71,25 +72,13 @@ Please let me know if you need any additional details.
 # attachment, so it renders inline in the signature like the sample.
 # ---------------------------------------------------------------------------
 
-COMPANY_LINE_NUMBER = "+1 469-392-4030"
+COMPANY_LINE_NUMBER = os.getenv("COMPANY_LINE_NUMBER", "")
 # Referenced as <img src="cid:{COMPANY_BANNER_CID}"> in build_signature_html
 # below, and attached inline (Content-ID header, not a regular attachment)
 # by gmail_send_service.build_mime_message — see BANNER_IMAGE_PATH there.
 COMPANY_BANNER_CID = "company_banner_img"
 
-# BUG FIX: previously a static file at static/email_assets/company_banner.png
-# — updating the banner meant manually copying a new file onto every
-# server (local + production separately), and a mismatch between them
-# was invisible until someone actually sent/previewed an email. Now
-# stored in Spaces (same bucket resumes/attachments already use) under
-# this one fixed key, always overwritten in place on update (see the
-# admin upload endpoint in main.py) — so replacing it once is
-# immediately live everywhere, no file copying or redeploy needed.
-# gmail_send_service.py fetches this fresh at send time (falling back to
-# the old static file only if Spaces isn't configured/reachable), and
-# the preview banner_src below now points at a backend endpoint that
-# proxies the same S3 object, instead of the old static file.
-COMPANY_BANNER_S3_KEY = "company-assets/banner.png"
+COMPANY_BANNER_S3_KEY = os.getenv("COMPANY_BANNER_S3_KEY", "company-assets/banner.png")
 
 
 # ---------------------------------------------------------------------------
@@ -213,7 +202,8 @@ def build_signature_text(
     if direct_number:
         lines.append(f"D: {format_us_phone(direct_number)}")
     if extension:
-        lines.append(f"T: {COMPANY_LINE_NUMBER}")
+        if COMPANY_LINE_NUMBER:
+            lines.append(f"T: {COMPANY_LINE_NUMBER}")
         lines.append(f"EXT {extension}")
     if linkedin_url:
         lines.append(linkedin_url)
@@ -315,7 +305,8 @@ def build_signature_html(
     if direct_number:
         rows.append(_phone_row_html(esc, direct_number))
     if extension:
-        rows.append(f'<div><b>T:</b> {esc(COMPANY_LINE_NUMBER)}</div>')
+        if COMPANY_LINE_NUMBER:
+            rows.append(f'<div><b>T:</b> {esc(COMPANY_LINE_NUMBER)}</div>')
         rows.append(f'<div>EXT {esc(extension)}</div>')
     if linkedin_url:
         rows.append(f'<div style="margin-top:6px;"><a href="{esc(linkedin_url)}" style="{_SIG_LINK}font-weight:600;">{esc(linkedin_url)}</a></div>')

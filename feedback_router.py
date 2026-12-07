@@ -51,6 +51,19 @@ def _ref(fid: int) -> str:
     return f"FB-{fid:04d}"
 
 
+def _detect_image_type(data: bytes) -> Optional[tuple[str, str]]:
+    """Verify image format via magic bytes instead of trusting Content-Type."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ("png", "image/png")
+    if data.startswith(b"\xff\xd8\xff"):
+        return ("jpg", "image/jpeg")
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return ("gif", "image/gif")
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ("webp", "image/webp")
+    return None
+
+
 def _clean(v: Optional[str], limit: int = 0) -> Optional[str]:
     if v is None:
         return None
@@ -207,14 +220,19 @@ async def create_feedback(
         raise HTTPException(status_code=422, detail=f"You can attach up to {MAX_IMAGES} images.")
     prepared = []  # (data, ext, content_type, name)
     for u in uploads:
-        ct = (u.content_type or "").lower()
-        if ct not in IMAGE_TYPES:
+        ct = (u.content_type or "").lower().split(";")[0].strip()
+        if ct and ct not in IMAGE_TYPES:
             raise HTTPException(status_code=422, detail="Only PNG, JPG, WEBP or GIF images are allowed.")
-        data = await u.read()
+        data = await u.read(MAX_IMAGE_BYTES + 1)
         if len(data) > MAX_IMAGE_BYTES:
             raise HTTPException(status_code=422, detail="Each image must be 10 MB or smaller.")
-        if data:
-            prepared.append((data, IMAGE_TYPES[ct], ct, os.path.basename(u.filename)[:200]))
+        if not data:
+            continue
+        detected = _detect_image_type(data)
+        if not detected:
+            raise HTTPException(status_code=422, detail="Invalid image file: only PNG, JPG, WEBP or GIF images are allowed.")
+        ext, verified_ct = detected
+        prepared.append((data, ext, verified_ct, os.path.basename(u.filename)[:200]))
 
     stored = []  # (key, name, content_type)
     for data, ext, ct, name in prepared:

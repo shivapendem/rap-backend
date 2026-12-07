@@ -15,9 +15,12 @@ consultant's stored phone/LinkedIn with unrelated edits (Skills, Work
 Auth, Employment Type), so a stricter backend rejection here would block
 every save for a consultant whose stored value predates this rule.
 """
+import os
 import re
 from typing import Optional
 from urllib.parse import urlsplit
+
+DEFAULT_PHONE_COUNTRY_CODE = os.getenv("DEFAULT_PHONE_COUNTRY_CODE", "1").strip().lstrip("+") or "1"
 
 
 _PHONE_CHARS = re.compile(r"^\+?[\d\s\-().]+$")
@@ -27,22 +30,31 @@ _LINKEDIN_HOST = re.compile(r"^(?:[a-z0-9-]+\.)*linkedin\.com$")
 
 
 def format_us_phone(raw: Optional[str]) -> Optional[str]:
-    """'+1 (469) 392-4030' for a valid US number in any common typing
-    style (4693924030, 469-392-4030, (469) 392 4030, +1 469.392.4030,
-    1-469-392-4030), else None. Area code and exchange must start 2-9."""
+    """Normalize a phone number:
+    - US/NANP 10-digit numbers (or +1 + 10 digits) -> '+1 (XXX) XXX-XXXX'
+    - International numbers with leading '+' (8-15 digits) -> '+<digits>'
+    - Local 10-digit numbers when DEFAULT_PHONE_COUNTRY_CODE != '1' -> '+<cc> <digits>'
+    Returns None when empty or not a recognizable phone number."""
     s = (raw or "").strip()
     if not s or not _PHONE_CHARS.match(s):
         return None
     digits = re.sub(r"\D", "", s)
     if s.startswith("+"):
-        if not (len(digits) == 11 and digits[0] == "1"):
-            return None
-        digits = digits[1:]
-    elif len(digits) == 11 and digits[0] == "1":
-        digits = digits[1:]
-    if not _US_TEN_DIGITS.match(digits):
+        if len(digits) == 11 and digits[0] == "1" and _US_TEN_DIGITS.match(digits[1:]):
+            d = digits[1:]
+            return f"+1 ({d[:3]}) {d[3:6]}-{d[6:]}"
+        if 8 <= len(digits) <= 15:
+            return f"+{digits}"
         return None
-    return f"+1 ({digits[:3]}) {digits[3:6]}-{digits[6:]}"
+    if DEFAULT_PHONE_COUNTRY_CODE == "1":
+        if len(digits) == 11 and digits[0] == "1":
+            digits = digits[1:]
+        if _US_TEN_DIGITS.match(digits):
+            return f"+1 ({digits[:3]}) {digits[3:6]}-{digits[6:]}"
+        return None
+    if 7 <= len(digits) <= 15:
+        return f"+{DEFAULT_PHONE_COUNTRY_CODE}{digits}"
+    return None
 
 
 def normalize_linkedin_url(raw: Optional[str]) -> Optional[str]:

@@ -269,7 +269,26 @@ async def confirm_send(
                 detail=profile_incomplete_message(consultant.full_name, _pc[0], _pc[1]),
             )
 
-        ats_score = request.ats_score or 0
+        if not request.generated_resume_id:
+            raise HTTPException(
+                status_code=400,
+                detail="A generated resume is required before sending.",
+            )
+
+        resume_result = await db.execute(
+            select(GeneratedResume).where(
+                GeneratedResume.id == request.generated_resume_id,
+                GeneratedResume.consultant_id == consultant.id,
+            )
+        )
+        selected_resume = resume_result.scalars().first()
+        if not selected_resume:
+            raise HTTPException(
+                status_code=404,
+                detail="Generated resume not found for this consultant.",
+            )
+
+        ats_score = float(selected_resume.ats_score) if selected_resume.ats_score is not None else 0
         if ats_score < 80:
             raise HTTPException(
                 status_code=400,
@@ -321,25 +340,10 @@ async def confirm_send(
         attachment_refs = None
         resume_source_path = None
         resume_display_name = None
-        if request.generated_resume_id:
-            try:
-                resume_result = await db.execute(
-                    select(GeneratedResume).where(GeneratedResume.id == request.generated_resume_id)
-                )
-                selected_resume = resume_result.scalars().first()
-                if selected_resume and selected_resume.docx_path:
-                    resume_source_path = selected_resume.docx_path
-                    base_name = selected_resume.filename or f"Resume_{selected_resume.id}.pdf"
-                    resume_display_name = Path(base_name).stem + ".docx"
-            except Exception as attach_err:
-                print(f"[confirm_send] resume lookup FAILED for resume_id={request.generated_resume_id}: {attach_err}")
-                from error_logger import log_db_error
-                await log_db_error(
-                    stage="confirm_send_resume_attach",
-                    error=attach_err,
-                    source_type="resume",
-                    source_id=request.generated_resume_id,
-                )
+        if selected_resume and selected_resume.docx_path:
+            resume_source_path = selected_resume.docx_path
+            base_name = selected_resume.filename or f"Resume_{selected_resume.id}.pdf"
+            resume_display_name = Path(base_name).stem + ".docx"
         if resume_source_path is None and consultant.base_resume_file_path:
             from resume_router import _ensure_base_resume_style
             await _ensure_base_resume_style(db, consultant)
@@ -347,6 +351,7 @@ async def confirm_send(
             resume_display_name = Path(consultant.base_resume_file_path).name
 
         if resume_source_path:
+            await db.commit()
             try:
                 body_bytes = None
                 if Path(resume_source_path).exists():
@@ -552,6 +557,36 @@ async def get_application_history(
     )
 
 
+async def _assert_application_access(
+    db: AsyncSession,
+    current_user: User,
+    app: Application,
+    *,
+    allow_consultant: bool = True,
+) -> None:
+    """Enforce role and ownership checks on Application endpoints."""
+    if current_user.role == "ADMIN":
+        return
+    if current_user.role == "RECRUITER":
+        rc_result = await db.execute(
+            select(RecruiterConsultant).where(
+                RecruiterConsultant.recruiter_id == current_user.id,
+                RecruiterConsultant.consultant_id == app.consultant_id,
+                RecruiterConsultant.is_active == True,
+            )
+        )
+        if not rc_result.scalars().first():
+            raise HTTPException(status_code=403, detail="Not your consultant's application.")
+        return
+    if allow_consultant and current_user.role == "CONSULTANT":
+        cons_result = await db.execute(select(Consultant).where(Consultant.user_id == current_user.id))
+        cons = cons_result.scalars().first()
+        if not cons or cons.id != app.consultant_id:
+            raise HTTPException(status_code=403, detail="Not your application.")
+        return
+    raise HTTPException(status_code=403, detail="Insufficient permissions for this application.")
+
+
 @router.get("/applications/{application_id}", response_model=ApplicationResponse)
 async def get_application(
     application_id: int,
@@ -563,6 +598,7 @@ async def get_application(
     app = result.scalars().first()
     if not app:
         raise HTTPException(status_code=404, detail="Application not found.")
+    await _assert_application_access(db, current_user, app, allow_consultant=True)
     return ApplicationResponse.from_orm_obj(app)
 
 
@@ -574,6 +610,9 @@ async def update_application_status(
     db: AsyncSession = Depends(get_db),
 ):
     """Update application status. Used by recruiters/admins to track progress."""
+    if current_user.role not in ("ADMIN", "RECRUITER"):
+        raise HTTPException(status_code=403, detail="Only admins and recruiters can update application status.")
+
     # NOTE: uses existing Application.VALID_STATUSES, not Phase 7's original set
     if request.status not in Application.VALID_STATUSES:
         raise HTTPException(
@@ -586,6 +625,7 @@ async def update_application_status(
     if not app:
         raise HTTPException(status_code=404, detail="Application not found.")
 
+    await _assert_application_access(db, current_user, app, allow_consultant=False)
     app.status = request.status
     await db.commit()
     return {"success": True, "message": f"Application status updated to {request.status}"}
@@ -782,6 +822,7 @@ async def download_application_resume(
     # through this same-origin endpoint, since this bucket
     # (nyc3.digitaloceanspaces.com) has no CORS policy allowing a
     # presigned URL to be fetched directly by the browser.
+    await db.commit()
     if s3_key:
         if not force_stream:
             from s3_service import generate_presigned_url
@@ -806,9 +847,10 @@ async def download_application_resume(
         # same viewer routing as an S3-stored resume.
         if not force_stream:
             from s3_service import generate_presigned_url, upload_file_to_s3
+            import hashlib
             import io
-            import uuid as _uuid
-            temp_s3_key = f"applications/{application_id}/view-temp/{_uuid.uuid4().hex}/{filename}"
+            content_tag = hashlib.sha256(body_bytes).hexdigest()[:16]
+            temp_s3_key = f"applications/{application_id}/view-temp/{content_tag}/{filename}"
             uploaded = await asyncio.to_thread(upload_file_to_s3, io.BytesIO(body_bytes), temp_s3_key, media_type)
             if uploaded:
                 presigned = generate_presigned_url(temp_s3_key)

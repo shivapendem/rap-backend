@@ -31,8 +31,19 @@ logger = logging.getLogger(__name__)
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto", bcrypt__truncate_error=False)
 
+# SECURITY FIX: NODE_ENV is a Node.js convention and is never set in this
+# Python backend's environment (confirmed absent from .env), so
+# IS_PRODUCTION silently evaluated to False everywhere it gates something
+# — including the Google OAuth audience check and the Host-header check
+# in main.py — even in production. ENVIRONMENT is the new, correct
+# variable to set going forward. NODE_ENV is kept as a fallback purely so
+# this can't regress any environment that happens to already set it.
+IS_PRODUCTION = os.getenv("ENVIRONMENT", os.getenv("NODE_ENV", "")).lower() == "production"
+
 SECRET_KEY = os.getenv("SECRET_KEY")
 if not SECRET_KEY:
+    if IS_PRODUCTION:
+        raise RuntimeError("SECRET_KEY env var must be set in production.")
     SECRET_KEY = "dev-only-insecure-secret-key-change-in-production"
     warnings.warn(
         "SECRET_KEY env var not set. Using insecure default — DO NOT use in production.",
@@ -42,14 +53,6 @@ if not SECRET_KEY:
 
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_HOURS = int(os.getenv("ACCESS_TOKEN_EXPIRE_HOURS", "120"))
-# SECURITY FIX: NODE_ENV is a Node.js convention and is never set in this
-# Python backend's environment (confirmed absent from .env), so
-# IS_PRODUCTION silently evaluated to False everywhere it gates something
-# — including the Google OAuth audience check and the Host-header check
-# in main.py — even in production. ENVIRONMENT is the new, correct
-# variable to set going forward. NODE_ENV is kept as a fallback purely so
-# this can't regress any environment that happens to already set it.
-IS_PRODUCTION = os.getenv("ENVIRONMENT", os.getenv("NODE_ENV", "")).lower() == "production"
 
 # ---------------------------------------------------------------------------
 # Auth utility functions — copied verbatim from main.py
@@ -79,11 +82,6 @@ def decode_access_token(token: str) -> dict:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired")
     except jwt.InvalidTokenError:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
-
-
-def set_session_cookies(response, token: str, request: Request | None = None) -> None:
-    """No-op: Authentication is handled entirely via Authorization headers on the frontend."""
-    pass
 
 
 async def get_current_user(
