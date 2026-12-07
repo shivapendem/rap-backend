@@ -1,6 +1,8 @@
+import re
 from typing import Optional, List
 from datetime import datetime
 from pydantic import BaseModel, field_validator
+from contact_format import format_us_phone, normalize_linkedin_url
 
 RESUME_TEMPLATE_IDS = {"classic", "compact", "modern", "executive", "timeline"}
 RESUME_STATUS_IDS = {
