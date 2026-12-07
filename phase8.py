@@ -7,8 +7,6 @@ from fastapi import APIRouter
 
 from phase8_pkg.schemas import *  # noqa: F401, F403
 from phase8_pkg.helpers import (  # noqa: F401
-    REDIS_URL,
-    check_redis_health,
     require_admin,
     record_api_latency,
     get_api_latency_5m,

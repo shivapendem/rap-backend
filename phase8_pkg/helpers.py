@@ -27,20 +27,6 @@ from models import (
 from phase8_audit_service import log_action, build_metadata_preview, describe_audit_rows
 from phase8_ai_usage_service import get_budget_threshold, set_budget_threshold, estimate_cost
 
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-
-
-async def check_redis_health() -> bool:
-    try:
-        import redis.asyncio as aioredis
-        r = await aioredis.from_url(REDIS_URL, decode_responses=True)
-        await r.ping()
-        await r.aclose()
-        return True
-    except Exception as e:
-        logging.getLogger("rap.cache").warning(f"Redis health check failed: {e}")
-        return False
-
 
 APP_TIMEZONE = os.getenv("APP_TIMEZONE", "America/Chicago").strip() or "America/Chicago"
 _CST_ZONE = ZoneInfo(APP_TIMEZONE)

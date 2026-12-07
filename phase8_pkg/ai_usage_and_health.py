@@ -384,10 +384,7 @@ async def system_health(
         await db.rollback()
         indicators.append(HealthIndicator(name="database", status="error", detail=str(e)))
 
-    redis_ok = await check_redis_health()
-    indicators.append(HealthIndicator(name="redis", status="ok" if redis_ok else "unavailable"))
-
-    overall = "ok" if all(i.status == "ok" for i in indicators if i.name == "database") else "degraded"
+    overall = "ok" if all(i.status == "ok" for i in indicators) else "degraded"
 
     latency_ms, latency_samples = get_api_latency_5m()
     queue_total, queue_breakdown = await _queue_depth(db)
