@@ -905,9 +905,10 @@ async def google_login(
             signing_key.key,
             algorithms=["RS256"],
             audience=client_id,
-            issuer=["https://accounts.google.com", "accounts.google.com"],
             leeway=30,
         )
+        if decoded.get("iss") not in ("https://accounts.google.com", "accounts.google.com"):
+            raise jwt.InvalidIssuerError("Invalid issuer")
     except jwt.PyJWKClientConnectionError:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
