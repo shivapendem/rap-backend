@@ -77,7 +77,7 @@ def build_metadata_preview(metadata: dict) -> str:
 # ---------------------------------------------------------------------------
 # Readable audit rows (admin dashboard "Recent activity" + Audit Logs page).
 # Turns {"consultant_ids": [...]} / {"before":..,"after":..} etc. into
-# "Ravikumar N assigned 8 consultants to Jashwanth M" with a Field /
+# "Admin User assigned 8 consultants to Recruiter User" with a Field /
 # Before / After list. Names are looked up in ONE query per table for the
 # whole page of rows. Never raises: any row it can't describe keeps the old
 # metadata preview text.

@@ -34,7 +34,8 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 # All user-facing date/time text is US Central (CST/CDT), like the frontend.
-_APP_TZ = ZoneInfo("America/Chicago")
+APP_TIMEZONE = os.getenv("APP_TIMEZONE", "America/Chicago").strip() or "America/Chicago"
+_APP_TZ = ZoneInfo(APP_TIMEZONE)
 
 from database import engine, Base, get_db, AsyncSessionLocal, DATABASE_URL
 from models import User, Requirement, Consultant, Notification, RequirementConsultantMatch, RecruiterConsultant, Application
@@ -45,7 +46,6 @@ from auth import (
     verify_password,
     get_password_hash,
     create_access_token,
-    set_session_cookies,
     get_current_user,
 )
 
@@ -240,15 +240,6 @@ class ConsultantResponse(BaseModel):
 # App lifespan
 # ---------------------------------------------------------------------------
 
-# Default users seeded on startup — keyed by email so restarts never duplicate or wipe data.
-# SECURITY: only seeds when SEED_DEMO_USERS=true is explicitly set (local/dev use only).
-# Never enable this in production.
-_SEED_DEMO_USERS = os.getenv("SEED_DEMO_USERS", "false").lower() == "true"
-_DEFAULT_USERS = [
-    {"email": "admin@rap.io",     "full_name": "Admin User",     "role": "ADMIN"},
-    {"email": "recruiter@rap.io", "full_name": "Recruiter User", "role": "RECRUITER"},
-]
-
 
 
 
@@ -292,31 +283,7 @@ async def lifespan(app: FastAPI):
     from notification_helper import ensure_notification_schema
     await ensure_notification_schema(engine)
 
-    # Insert-if-not-exists keyed by email — never touches rows that already exist.
-    # SECURITY FIX: this used to unconditionally create admin@rap.io /
-    # recruiter@rap.io with a hardcoded password ("password123!") on every
-    # single app startup, forever — a permanent default-credential backdoor
-    # into ADMIN. Now it's opt-in (SEED_DEMO_USERS=true, local/dev only) and
-    # generates a random password printed once to the server console instead
-    # of a fixed, publicly-guessable one. `session` stays created
-    # unconditionally — the gmail_connected sync block right after this one
-    # reuses the same session/async-with and would break without it.
     async with AsyncSessionLocal() as session:
-        if _SEED_DEMO_USERS:
-            import secrets
-            for u in _DEFAULT_USERS:
-                result = await session.execute(select(User).where(User.email == u["email"]))
-                if not result.scalars().first():
-                    temp_password = secrets.token_urlsafe(12)
-                    session.add(User(
-                        email=u["email"],
-                        full_name=u["full_name"],
-                        role=u["role"],
-                        password_hash=get_password_hash(temp_password),
-                    ))
-                    print(f"Seeded default user: {u['email']} — TEMP PASSWORD: {temp_password} (change on first login)")
-            await session.commit()
-
         # BUG FIX ("authorize a candidate, restart the backend, they're back
         # to Unauthorized"): this used to also run an unconditional UPDATE
         # on `users.is_authorized` on every single app startup, recomputing
@@ -393,21 +360,15 @@ app.mount("/static", StaticFiles(directory=os.path.join(os.path.dirname(__file__
 from starlette.middleware.gzip import GZipMiddleware
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 
-_CORS_ALLOWED_ORIGINS = [
-    # Production Frontend
-    "https://rap-swart.vercel.app",
-
-    # Local Development
+_DEFAULT_CORS_ORIGINS = [
     "http://localhost:3000",
     "http://127.0.0.1:3000",
     "http://localhost:3001",
-
-    # Backend Server itself
-    "http://137.184.96.50:8000",
-    "http://137.184.96.50:3000",
-    "https://rapapi.techtroup.com",
-    "https://rap-ten-beta.vercel.app",
 ]
+_env_cors = os.getenv("CORS_ALLOWED_ORIGINS", "")
+_CORS_ALLOWED_ORIGINS = [
+    origin.strip() for origin in _env_cors.split(",") if origin.strip()
+] or _DEFAULT_CORS_ORIGINS
 
 app.add_middleware(
     CORSMiddleware,
@@ -550,6 +511,9 @@ app.include_router(matching_router, prefix="/api/matching", tags=["matching"])
 from feedback_router import router as feedback_router  # noqa: E402
 app.include_router(feedback_router)
 
+from phase8_websocket import router as phase8_websocket_router  # noqa: E402
+app.include_router(phase8_websocket_router)
+
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
@@ -566,13 +530,22 @@ app.include_router(feedback_router)
 # since the 429 below returns before that notification code ever runs.
 _LOGIN_ATTEMPT_WINDOW_SECONDS = 15 * 60
 _LOGIN_MAX_ATTEMPTS = 5
+_LOGIN_MAX_TRACKED_KEYS = 5000
 _login_failed_attempts: dict[str, list[float]] = {}
 
 
+def _norm_login_key(email: str) -> str:
+    return (email or "").strip().lower()
+
+
 def _check_login_rate_limit(email: str) -> None:
+    key = _norm_login_key(email)
     now = time.time()
-    attempts = [t for t in _login_failed_attempts.get(email, []) if now - t < _LOGIN_ATTEMPT_WINDOW_SECONDS]
-    _login_failed_attempts[email] = attempts
+    attempts = [t for t in _login_failed_attempts.get(key, []) if now - t < _LOGIN_ATTEMPT_WINDOW_SECONDS]
+    if attempts:
+        _login_failed_attempts[key] = attempts
+    else:
+        _login_failed_attempts.pop(key, None)
     if len(attempts) >= _LOGIN_MAX_ATTEMPTS:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -581,11 +554,20 @@ def _check_login_rate_limit(email: str) -> None:
 
 
 def _record_failed_login(email: str) -> None:
-    _login_failed_attempts.setdefault(email, []).append(time.time())
+    key = _norm_login_key(email)
+    now = time.time()
+    if key not in _login_failed_attempts and len(_login_failed_attempts) >= _LOGIN_MAX_TRACKED_KEYS:
+        # Evict expired entries first, then oldest if still at cap
+        expired = [k for k, ts in _login_failed_attempts.items() if not ts or now - ts[-1] >= _LOGIN_ATTEMPT_WINDOW_SECONDS]
+        for k in expired:
+            _login_failed_attempts.pop(k, None)
+        if len(_login_failed_attempts) >= _LOGIN_MAX_TRACKED_KEYS:
+            _login_failed_attempts.pop(next(iter(_login_failed_attempts)), None)
+    _login_failed_attempts.setdefault(key, []).append(now)
 
 
 def _clear_failed_logins(email: str) -> None:
-    _login_failed_attempts.pop(email, None)
+    _login_failed_attempts.pop(_norm_login_key(email), None)
 
 
 @app.post("/auth/login", response_model=LoginResponse)
@@ -595,9 +577,10 @@ async def login(
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
-    _check_login_rate_limit(request.email)
+    norm_email = _norm_login_key(request.email)
+    _check_login_rate_limit(norm_email)
 
-    result = await db.execute(select(User).where(User.email == request.email))
+    result = await db.execute(select(User).where(func.lower(User.email) == norm_email))
     user = result.scalars().first()
 
     # BUG FIX: avoid user enumeration — same error for bad user or bad password
@@ -608,10 +591,10 @@ async def login(
         verify_password, request.password, user.password_hash
     )
     if not password_ok:
-        _record_failed_login(request.email)
+        _record_failed_login(norm_email)
         try:
             from notification_helper import notify_by_role
-            await notify_by_role(db, roles=["ADMIN"], title="Failed login attempt", body=f"Failed login attempt for email: {request.email}")
+            await notify_by_role(db, roles=["ADMIN"], title="Failed login attempt", body=f"Failed login attempt for email: {norm_email}")
         except Exception as e:
             print(f"[login-notify] FAILED: {e}")  # never let notification failure block the actual auth rejection
         raise HTTPException(
@@ -634,10 +617,9 @@ async def login(
                 detail="Account is deactivated. Contact your administrator.",
             )
 
-    _clear_failed_logins(user.email)
+    _clear_failed_logins(norm_email)
 
     token = create_access_token(data={"sub": user.email, "role": user.role})
-    set_session_cookies(response, token)
 
     # Real last-login tracking — backs the admin Consultants screen's
     # "Last Login" stat, which was previously hardcoded to null on the
@@ -666,7 +648,7 @@ async def login(
             metadata={"full_name": user.full_name, "email": user.email, "role": user.role},
         )
     except Exception as e:
-        logger.warning(f"[login-audit] FAILED: {e}")
+        print(f"[login-audit] FAILED: {e}")
 
     await db.commit()
 
@@ -681,7 +663,7 @@ async def login(
 
 
 @app.post("/auth/logout")
-async def logout(request: Request, db: AsyncSession = Depends(get_db)):
+async def logout(request: Request):
     # Simply return success; the client handles clearing the JWT for the session.
     # We no longer pause Gmail access so that emails can continue sending in the background.
     return {"message": "Logged out successfully"}
@@ -889,6 +871,12 @@ async def _save_consultant_gmail_token(user_id: int, user_email: str, token_data
     return False
 
 
+_GOOGLE_JWKS_CLIENT = jwt.PyJWKClient(
+    "https://www.googleapis.com/oauth2/v3/certs",
+    cache_keys=True,
+)
+
+
 @app.post("/auth/google/callback", response_model=LoginResponse)
 async def google_login(
     request: GoogleLoginRequest,
@@ -910,16 +898,28 @@ async def google_login(
     if not id_token:
         raise HTTPException(status_code=400, detail="Missing id_token from Google response")
 
-    # BUG FIX: verify the signature with Google's public keys in production;
-    # for simplicity we decode without verification here but add aud check.
     try:
-        decoded = jwt.decode(id_token, options={"verify_signature": False}, algorithms=["RS256"])
-    except jwt.DecodeError:
-        raise HTTPException(status_code=400, detail="Malformed Google id_token")
+        signing_key = await asyncio.to_thread(_GOOGLE_JWKS_CLIENT.get_signing_key_from_jwt, id_token)
+        decoded = jwt.decode(
+            id_token,
+            signing_key.key,
+            algorithms=["RS256"],
+            audience=client_id,
+            leeway=30,
+        )
+        if decoded.get("iss") not in ("https://accounts.google.com", "accounts.google.com"):
+            raise jwt.InvalidIssuerError("Invalid issuer")
+    except jwt.PyJWKClientConnectionError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to verify Google id_token signature at this time",
+        )
+    except jwt.PyJWTError as exc:
+        print(f"[google-login] id_token verification failed: {exc!r}")
+        raise HTTPException(status_code=401, detail="Invalid Google id_token")
 
-    aud = decoded.get("aud")
-    if IS_PRODUCTION and aud != client_id:
-        raise HTTPException(status_code=400, detail="Token audience mismatch")
+    if decoded.get("email_verified") is False:
+        raise HTTPException(status_code=400, detail="Google email address is not verified")
 
     email: str = decoded.get("email")
     if not email:
@@ -947,7 +947,6 @@ async def google_login(
             await asyncio.sleep(0.5 * attempt)
 
     token = create_access_token(data={"sub": user_info["email"], "role": user_info["role"]})
-    set_session_cookies(response, token)
 
     gmail_connected: Optional[bool] = None
     if user_info["role"] == "CONSULTANT":
@@ -1464,8 +1463,7 @@ async def get_requirements(
         and db.get_bind().dialect.name == "postgresql"
     )
     if _collapse_on:
-        from sqlalchemy import cast as _cast, literal as _literal, Text as _Text, exists as _exists, BigInteger as _BigInt, any_ as _any, bindparam as _bindparam
-        from sqlalchemy.dialects.postgresql import ARRAY as _ARRAY
+        from sqlalchemy import cast as _cast, literal as _literal, Text as _Text, exists as _exists
         _cmodes = await load_account_modes(db)
         _crn = func.row_number().over(
             partition_by=[
@@ -1480,14 +1478,10 @@ async def get_requirements(
                 Requirement.id.asc(),
             ],
         )
-        _cranked = query.with_only_columns(Requirement.id.label("rid"), _crn.label("rn")).subquery()
-        # Two steps (ids first, then ANY(array)) so the planner can never
-        # turn the window into a per-row subquery.
-        _keep_ids = [r[0] for r in (await db.execute(select(_cranked.c.rid).where(_cranked.c.rn == 1))).all()]
-        query = query.where(Requirement.id == _any(_bindparam("collapsed_ids", _keep_ids, type_=_ARRAY(_BigInt))))
-
-    count_query = select(func.count()).select_from(query.subquery())
-    total = (await db.execute(count_query)).scalar_one()
+        _cranked = query.with_only_columns(Requirement.id.label("rid"), _crn.label("rn")).cte("collapsed_ranked")
+        base_select = select(Requirement).join(_cranked, Requirement.id == _cranked.c.rid).where(_cranked.c.rn == 1)
+    else:
+        base_select = query
 
     actual_sort = "received_date" if sort_by == "received_at" else sort_by
     sort_col = getattr(Requirement, actual_sort)
@@ -1501,10 +1495,21 @@ async def get_requirements(
     if new_match_subq is not None:
         # New matches first, then the caller's chosen order.
         order_cols.insert(0, case((Requirement.id.in_(new_match_subq), 0), else_=1))
-    query = query.order_by(*order_cols)
-    query = query.offset((page - 1) * page_size).limit(page_size)
 
-    reqs = (await db.execute(query)).scalars().all()
+    paged_query = (
+        base_select.add_columns(func.count().over().label("_total"))
+        .order_by(*order_cols)
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
+    raw_rows = (await db.execute(paged_query)).all()
+    reqs = [r[0] for r in raw_rows]
+    if raw_rows:
+        total = int(raw_rows[0][1])
+    elif page == 1:
+        total = 0
+    else:
+        total = int((await db.execute(select(func.count()).select_from(base_select.subquery()))).scalar_one() or 0)
     if new_match_subq is not None and reqs:
         _flag_ids = {row[0] for row in (await db.execute(
             new_match_subq.where(RequirementConsultantMatch.requirement_id.in_([r.id for r in reqs]))
@@ -1730,18 +1735,9 @@ async def get_requirements(
     )
 
 
-@app.get("/api/consultants", response_model=List[ConsultantResponse])
-async def get_consultants(
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    result = await db.execute(select(Consultant))
-    return result.scalars().all()
-
-
 class UpdateMeRequest(BaseModel):
     full_name: Optional[str] = None
-    email: Optional[str] = None
+    email: Optional[EmailStr] = None
     mobile_number: Optional[str] = None
     extension: Optional[str] = None
     linkedin_url: Optional[str] = None
@@ -1788,16 +1784,65 @@ async def get_me(
     }
 
 
+_UNSAFE_HTML_TAGS = {
+    "script", "style", "iframe", "object", "embed", "form",
+    "input", "button", "link", "meta", "base", "svg", "math",
+}
+
+
+def _sanitize_email_signature(raw_html: str) -> str:
+    """Strip active content (scripts, event handlers, javascript: URIs) from signature HTML."""
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(raw_html, "html.parser")
+    for tag in soup.find_all(_UNSAFE_HTML_TAGS):
+        tag.decompose()
+    for tag in soup.find_all(True):
+        for attr in list(tag.attrs.keys()):
+            attr_l = attr.lower()
+            if attr_l.startswith("on") or attr_l == "srcdoc":
+                del tag.attrs[attr]
+                continue
+            if attr_l in ("href", "src", "xlink:href"):
+                val = tag.attrs[attr]
+                if isinstance(val, list):
+                    val = " ".join(val)
+                val_norm = "".join(str(val).split()).lower()
+                if val_norm.startswith(("javascript:", "vbscript:")):
+                    del tag.attrs[attr]
+                elif val_norm.startswith("data:") and not val_norm.startswith("data:image/"):
+                    del tag.attrs[attr]
+    return str(soup)
+
+
 @app.put("/auth/me")
 async def update_me(
     body: UpdateMeRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    new_token: Optional[str] = None
     if body.full_name is not None:
         current_user.full_name = body.full_name
     if body.email is not None:
-        current_user.email = body.email.lower().strip()
+        new_email = str(body.email).lower().strip()
+        if new_email != (current_user.email or "").lower().strip():
+            existing = (await db.execute(
+                select(User.id).where(
+                    func.lower(User.email) == new_email,
+                    User.id != current_user.id,
+                )
+            )).scalar_one_or_none()
+            if existing is not None:
+                raise HTTPException(status_code=409, detail="Email address is already in use.")
+            current_user.email = new_email
+            consultant = (await db.execute(
+                select(Consultant).where(Consultant.user_id == current_user.id)
+            )).scalars().first()
+            if consultant is not None:
+                consultant.email = new_email
+            new_token = create_access_token(
+                data={"sub": current_user.email, "role": current_user.role, "user_id": current_user.id}
+            )
     if body.mobile_number is not None:
         current_user.mobile_number = body.mobile_number
     if body.extension is not None:
@@ -1807,11 +1852,11 @@ async def update_me(
     if body.designation is not None:
         current_user.designation = body.designation
     if body.email_signature is not None:
-        current_user.email_signature = body.email_signature
+        current_user.email_signature = _sanitize_email_signature(body.email_signature)
 
     await db.commit()
     await db.refresh(current_user)
-    return {
+    payload = {
         "success": True,
         "user": {
             "id": str(current_user.id),
@@ -1820,6 +1865,9 @@ async def update_me(
             "role": current_user.role,
         }
     }
+    if new_token is not None:
+        payload["access_token"] = new_token
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -1834,14 +1882,12 @@ async def update_me(
 @app.get("/api/settings/company-banner")
 async def get_company_banner():
     """
-    Streams the current company banner image. Used by the Email Preview
-    modal's <img> tag (get_email_preview in phase7.py sets banner_src to
-    this URL) — proxied through the API rather than a direct Spaces URL
-    so the browser never needs a bucket CORS policy, same pattern
-    download_file_from_s3 is already used for elsewhere in this app.
-    Any authenticated user can view it (it's not sensitive — the same
-    image is about to be emailed to external vendors anyway); only
-    uploading a replacement is admin-restricted, below.
+    Public (no auth) — streams the current company banner image. Used by
+    the Email Preview modal's plain <img> tag (get_email_preview in phase7.py
+    sets banner_src to this URL) — proxied through the API rather than a
+    direct Spaces URL so the browser never needs a bucket CORS policy. Not
+    sensitive (the same image is emailed to external vendors); uploading a
+    replacement is admin-restricted below.
     """
     from gmail_send_service import _resolve_banner_bytes
     import mimetypes
@@ -1868,6 +1914,9 @@ _IMAGE_EXT_BY_CONTENT_TYPE = {
     "image/gif": ".gif",
     "image/webp": ".webp",
 }
+
+
+MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024
 
 
 def _validate_and_normalize_image_upload(file_bytes: bytes) -> str:
@@ -1910,13 +1959,16 @@ async def upload_company_banner(
     if current_user.role != "ADMIN":
         raise HTTPException(status_code=403, detail="Only admins can change the company banner.")
 
-    file_bytes = await file.read()
+    file_bytes = await file.read(MAX_IMAGE_UPLOAD_BYTES + 1)
+    if len(file_bytes) > MAX_IMAGE_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Image file must be 10 MB or smaller.")
     detected_content_type = _validate_and_normalize_image_upload(file_bytes)
     file.file.seek(0)
 
     from email_template import COMPANY_BANNER_S3_KEY
     from s3_service import upload_file_to_s3
 
+    await db.commit()
     success = await asyncio.to_thread(
         upload_file_to_s3, file.file, COMPANY_BANNER_S3_KEY, content_type=detected_content_type
     )
@@ -1958,7 +2010,9 @@ async def upload_signature_image(
     each upload gets its own key (unlike the company banner's one fixed
     key) since a signature can hold more than one image and different
     users' signatures must never collide."""
-    file_bytes = await file.read()
+    file_bytes = await file.read(MAX_IMAGE_UPLOAD_BYTES + 1)
+    if len(file_bytes) > MAX_IMAGE_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Image file must be 10 MB or smaller.")
     detected_content_type = _validate_and_normalize_image_upload(file_bytes)
     file.file.seek(0)
 
@@ -1968,6 +2022,7 @@ async def upload_signature_image(
     ext = _IMAGE_EXT_BY_CONTENT_TYPE.get(detected_content_type, ".png")
     s3_key = f"{SIGNATURE_IMAGE_S3_PREFIX}{current_user.id}/{_uuid.uuid4()}{ext}"
 
+    await db.commit()
     success = await asyncio.to_thread(
         upload_file_to_s3, file.file, s3_key, content_type=detected_content_type
     )

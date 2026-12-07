@@ -97,13 +97,14 @@ async def check_duplicate_application(
     requirement_id: int,
     consultant_id: int,
 ) -> None:
-    """Raise 409 if application already exists for same requirement+consultant."""
+    """Raise 409 if a non-FAILED application already exists for same requirement+consultant."""
     from models import Application
 
     result = await db.execute(
         select(Application).where(
             Application.requirement_id == requirement_id,
             Application.consultant_id == consultant_id,
+            Application.status != "FAILED",
         )
     )
     existing = result.scalars().first()

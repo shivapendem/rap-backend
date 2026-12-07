@@ -525,16 +525,20 @@ async def create_email_queue(
             )
         )
         existing_app = existing_app_result.scalars().first()
+        recruiter_id = current_user.id if current_user.role in ("RECRUITER", "ADMIN") else None
         if existing_app:
             existing_app.status = "PENDING"
             existing_app.vendor_email = body.to_email
             existing_app.cc_email = final_cc
             existing_app.email_subject = body.subject
+            if recruiter_id and not existing_app.recruiter_id:
+                existing_app.recruiter_id = recruiter_id
         else:
             from datetime import datetime, timezone
             db.add(Application(
                 consultant_id=consultant_id,
                 requirement_id=body.requirement_id,
+                recruiter_id=recruiter_id,
                 status="PENDING",
                 vendor_email=body.to_email,
                 cc_email=final_cc,
@@ -562,12 +566,12 @@ async def create_email_queue(
 
 @router.get("/api/consultant/email-queue")
 async def list_email_queue(
-    page: int = 1,
-    page_size: int = 20,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=200),
     consultant_id: Optional[str] = Query(None, description="Comma-separated consultant profile ids to filter by"),
     sent_by_role: Optional[str] = Query(None, description="Comma-separated roles to filter by: ADMIN, RECRUITER, CONSULTANT"),
     search: Optional[str] = Query(None, description="Free-text match against subject, to/from email, and consultant name"),
-    status: Optional[str] = Query(None, description="QUEUED, SENT, or FAILED — filters this consultant's own queue view"),
+    status: Optional[str] = Query(None, description="QUEUED, PROCESSING, SENT, or FAILED — filters this consultant's own queue view"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -625,7 +629,7 @@ async def list_email_queue(
     # (the second application of the same .where() clause is a no-op)
     # but confusing and worth cleaning up.
     if status:
-        valid_statuses = {"QUEUED", "SENT", "FAILED"}
+        valid_statuses = {"QUEUED", "PROCESSING", "SENT", "FAILED"}
         status_upper = status.strip().upper()
         if status_upper not in valid_statuses:
             raise HTTPException(status_code=422, detail=f"status must be one of {sorted(valid_statuses)}")
@@ -678,8 +682,8 @@ async def list_email_queue(
         "data": [
             {
                 "id": str(item.id),
-                "consultant_id": str(item.consultant_id),
-                "consultant_name": cons.full_name if cons else str(item.consultant_id),
+                "consultant_id": str(item.consultant_id) if item.consultant_id is not None else None,
+                "consultant_name": cons.full_name if cons else (str(item.consultant_id) if item.consultant_id is not None else None),
                 # Email Queue -> consultant name opens User Management (/admin/users/:userId).
                 "consultant_user_id": str(cons.user_id) if cons and cons.user_id else None,
                 "requirement_id": str(item.requirement_id) if item.requirement_id else None,
@@ -799,14 +803,26 @@ async def get_cc_options(
     }
 
 
-SERVICE_ACCOUNT_SENDER_SUFFIX = "@savantisintelli.com"
+SERVICE_ACCOUNT_DOMAINS = tuple(
+    d.strip().lower().lstrip("@")
+    for d in os.getenv("SERVICE_ACCOUNT_DOMAINS", "").split(",")
+    if d.strip()
+)
+
+
+def is_service_account_email(email: Optional[str]) -> bool:
+    """True when the email belongs to a configured Workspace service-account domain."""
+    addr = (email or "").strip().lower()
+    if "@" not in addr or not SERVICE_ACCOUNT_DOMAINS:
+        return False
+    return addr.split("@", 1)[1] in SERVICE_ACCOUNT_DOMAINS
 
 
 def _gmail_not_connected(consultant) -> bool:
     """True when this consultant's applications cannot be sent because their
-    Gmail is not connected. Savantis-domain addresses send through the service
-    account and never need a personal Gmail connection."""
-    if (consultant.email or "").strip().lower().endswith(SERVICE_ACCOUNT_SENDER_SUFFIX):
+    Gmail is not connected. Service-account-domain addresses send through the
+    service account and never need a personal Gmail connection."""
+    if is_service_account_email(consultant.email):
         return False
     return not bool(consultant.gmail_connected)
 
@@ -908,23 +924,11 @@ async def send_email_now(
     current_user: User = Depends(get_current_user),
 ):
     """
-    Send an application email immediately and record it in `applications`
-    on success — used by the Apply-to-Requirement page (admin, recruiter,
-    and consultant all share that page) instead of create_email_queue.
-
-    BUG FIX: that page previously called create_email_queue for every role
-    (admin/recruiter/consultant), which only ever inserts a QUEUED row and
-    waits for the background worker's next poll — it never wrote to
-    `applications` at all, on success or failure. Every "Apply" from that
-    page silently only ever showed up in the Email Queue, never in the
-    Applications tracker, no matter who sent it. This endpoint reuses the
-    exact same consultant-resolution logic as create_email_queue (copied
-    below, not refactored into a shared helper, to avoid risking a change
-    in create_email_queue's still-used queue-and-wait behavior for the
-    actual Compose pages), then sends immediately via the same
-    process_single_email_queue_item used by the background worker, so the
-    caller gets a real success/failure result and, on success, a real
-    `applications` row — not just "queued".
+    Enqueue an application email (`status="QUEUED"`) with rate-limited
+    `scheduled_at` spacing and record a `PENDING` row in `applications`
+    (plus `APPLIED` on `RequirementConsultantMatch`) — used by the
+    Apply-to-Requirement page so instant-send spam triggers and request
+    blocking are avoided while the background worker handles delivery.
     """
     from models import EmailQueue, Consultant, User
     from sqlalchemy import select as sa_select
@@ -1255,16 +1259,20 @@ async def send_email_now(
             )
         )
         existing_app = existing_app_result.scalars().first()
+        recruiter_id = current_user.id if current_user.role in ("RECRUITER", "ADMIN") else None
         if existing_app:
             existing_app.status = "PENDING"
             existing_app.vendor_email = body.to_email
             existing_app.cc_email = final_cc
             existing_app.email_subject = body.subject
+            if recruiter_id and not existing_app.recruiter_id:
+                existing_app.recruiter_id = recruiter_id
         else:
             from datetime import datetime, timezone
             db.add(Application(
                 consultant_id=consultant_id,
                 requirement_id=body.requirement_id,
+                recruiter_id=recruiter_id,
                 status="PENDING",
                 vendor_email=body.to_email,
                 cc_email=final_cc,
@@ -1298,6 +1306,7 @@ async def send_email_now(
     }
 
 ALLOWED_ATTACHMENT_EXTENSIONS = {".pdf", ".doc", ".docx"}
+MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 
 @router.post("/api/consultant/email-queue/upload-attachment")
 async def upload_attachment(
@@ -1325,8 +1334,10 @@ async def upload_attachment(
             detail="File type not allowed. Only PDF, DOC and DOCX files can be attached.",
         )
     safe_original = sanitize_attachment_filename(file.filename)
-    unique_name = f"{uuid.uuid4()}__{safe_original}"
-    contents = await file.read()
+    unique_name = f"u{current_user.id}_{uuid.uuid4()}__{safe_original}"
+    contents = await file.read(MAX_ATTACHMENT_BYTES + 1)
+    if len(contents) > MAX_ATTACHMENT_BYTES:
+        raise HTTPException(status_code=413, detail="Attachment must be 10 MB or smaller.")
 
     from s3_service import upload_file_to_s3
     import io
@@ -1355,11 +1366,100 @@ async def upload_attachment(
     }
 
 
+async def _assert_attachment_ref_access(
+    db: AsyncSession,
+    current_user: User,
+    clean_ref: str,
+) -> None:
+    """Enforce role and ownership checks for download_queue_attachment."""
+    norm = clean_ref.replace("\\", "/")
+    if ".." in norm.split("/"):
+        raise HTTPException(status_code=400, detail="Invalid attachment reference.")
+
+    if "/" in norm and not (
+        norm.startswith(EMAIL_ATTACHMENT_S3_PREFIX) or norm.startswith("resumes/")
+    ):
+        raise HTTPException(status_code=403, detail="Invalid attachment key prefix.")
+
+    if current_user.role == "ADMIN":
+        return
+
+    # Freshly uploaded attachment by this user before EmailQueue row creation
+    if norm.startswith(f"{EMAIL_ATTACHMENT_S3_PREFIX}u{current_user.id}_"):
+        return
+
+    from models import Application, Consultant, GeneratedResume, RecruiterConsultant
+    basename = os.path.basename(norm)
+
+    # Determine consultant_ids accessible to this caller
+    allowed_consultant_ids: set[int] = set()
+    if current_user.role == "CONSULTANT":
+        c_rows = (await db.execute(select(Consultant.id).where(Consultant.user_id == current_user.id))).scalars().all()
+        allowed_consultant_ids.update(c_rows)
+    elif current_user.role == "RECRUITER":
+        rc_rows = (await db.execute(
+            select(RecruiterConsultant.consultant_id).where(
+                RecruiterConsultant.recruiter_id == current_user.id,
+                RecruiterConsultant.is_active == True,
+            )
+        )).scalars().all()
+        allowed_consultant_ids.update(rc_rows)
+    else:
+        raise HTTPException(status_code=403, detail="Insufficient permissions to access attachments.")
+
+    # 1. Check GeneratedResume ownership
+    if norm.startswith("resumes/"):
+        res_rows = (await db.execute(
+            select(GeneratedResume.consultant_id).where(GeneratedResume.file_path == norm)
+        )).scalars().all()
+        if any(cid in allowed_consultant_ids for cid in res_rows):
+            return
+
+    # 2. Check Application ownership (attachments_sent / resume_attachment_path)
+    if allowed_consultant_ids:
+        app_rows = (await db.execute(
+            select(Application.resume_attachment_path, Application.attachments_sent).where(
+                Application.consultant_id.in_(list(allowed_consultant_ids))
+            )
+        )).all()
+        for r_path, att_sent in app_rows:
+            if r_path and (r_path == norm or os.path.basename(r_path) == basename):
+                return
+            if isinstance(att_sent, list) and any(
+                str(a) == norm or os.path.basename(str(a)) == basename for a in att_sent
+            ):
+                return
+
+    # 3. Check EmailQueue ownership (accessible items for this caller)
+    eq_query = select(EmailQueue.attachments)
+    if current_user.role == "CONSULTANT":
+        if not allowed_consultant_ids:
+            raise HTTPException(status_code=403, detail="Not authorized to access this attachment.")
+        eq_query = eq_query.where(EmailQueue.consultant_id.in_(list(allowed_consultant_ids)))
+    else:
+        from sqlalchemy import or_
+        clauses = [EmailQueue.sent_by_user_id == current_user.id]
+        if allowed_consultant_ids:
+            clauses.append(EmailQueue.consultant_id.in_(list(allowed_consultant_ids)))
+        eq_query = eq_query.where(or_(*clauses))
+
+    eq_rows = (await db.execute(eq_query)).scalars().all()
+    for atts in eq_rows:
+        if isinstance(atts, list):
+            for a in atts:
+                ref_val = a.get("path") if isinstance(a, dict) else str(a)
+                if ref_val and (ref_val == norm or os.path.basename(ref_val) == basename):
+                    return
+
+    raise HTTPException(status_code=403, detail="Not authorized to access this attachment.")
+
+
 @router.get("/api/consultant/email-queue/download-attachment")
 async def download_queue_attachment(
     ref: str = Query(...),
     force_stream: bool = False,
     current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """
     Get a downloadable URL or serve attachment file for email queue item.
@@ -1392,6 +1492,8 @@ async def download_queue_attachment(
     clean_ref = ref.strip()
     if not clean_ref:
         raise HTTPException(status_code=400, detail="ref is required")
+
+    await _assert_attachment_ref_access(db, current_user, clean_ref)
 
     import mimetypes as _mimetypes
 
@@ -1439,7 +1541,9 @@ async def download_queue_attachment(
         mime_type = _mimetypes.guess_type(filename)[0] or "application/octet-stream"
         with open(local_path, "rb") as f:
             local_bytes = f.read()
-        temp_s3_key = f"{EMAIL_ATTACHMENT_S3_PREFIX}view-temp/{uuid.uuid4().hex}/{filename}"
+        import hashlib
+        content_tag = hashlib.sha256(local_bytes).hexdigest()[:16]
+        temp_s3_key = f"{EMAIL_ATTACHMENT_S3_PREFIX}view-temp/{content_tag}/{filename}"
         uploaded = await asyncio.to_thread(upload_file_to_s3, io.BytesIO(local_bytes), temp_s3_key, mime_type)
         if uploaded:
             url = generate_presigned_url(temp_s3_key)
@@ -1557,7 +1661,7 @@ async def delete_email_queue_item(
     current_user: User = Depends(get_current_user),
 ):
     """Delete email queue item."""
-    from models import EmailQueue
+    from models import Application, EmailQueue, RequirementConsultantMatch
     result = await db.execute(
         select(EmailQueue).where(EmailQueue.id == item_id)
     )
@@ -1565,6 +1669,39 @@ async def delete_email_queue_item(
     if not item:
         raise HTTPException(status_code=404, detail="Email queue item not found")
     await _assert_email_queue_access(db, current_user, item)
+
+    if item.requirement_id and item.status != "SENT":
+        other_active = (await db.execute(
+            select(EmailQueue.id).where(
+                EmailQueue.consultant_id == item.consultant_id,
+                EmailQueue.requirement_id == item.requirement_id,
+                EmailQueue.id != item.id,
+                EmailQueue.status.in_(("QUEUED", "SENT")),
+            ).limit(1)
+        )).scalar_one_or_none()
+
+        if not other_active:
+            app_row = (await db.execute(
+                select(Application).where(
+                    Application.consultant_id == item.consultant_id,
+                    Application.requirement_id == item.requirement_id,
+                )
+            )).scalars().first()
+
+            has_sent_app = app_row is not None and app_row.status == "SENT"
+            if app_row is not None and app_row.status == "PENDING":
+                await db.delete(app_row)
+
+            if not has_sent_app:
+                match_row = (await db.execute(
+                    select(RequirementConsultantMatch).where(
+                        RequirementConsultantMatch.requirement_id == item.requirement_id,
+                        RequirementConsultantMatch.consultant_id == item.consultant_id,
+                    )
+                )).scalars().first()
+                if match_row is not None and match_row.status == "APPLIED":
+                    match_row.status = "MATCHING"
+
     await db.delete(item)
     await db.commit()
     return {"success": True, "message": f"Email queue item {item_id} deleted"}

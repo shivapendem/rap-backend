@@ -208,10 +208,12 @@ async def assign_consultant(
 
 @router.get("/consultants", response_model=List[ConsultantAdminRowDTO])
 async def list_all_consultants(
+    limit: Optional[int] = Query(None, ge=1, le=5000),
+    offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(require_admin),
 ):
-    return await ConsultantAssignmentService.list_consultants(db)
+    return await ConsultantAssignmentService.list_consultants(db, limit=limit, offset=offset)
 
 
 @router.delete("/users/{user_id}/consultant")

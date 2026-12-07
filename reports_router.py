@@ -144,17 +144,22 @@ async def get_admin_reports(
     if current_user.role not in ("ADMIN", "RECRUITER", "CONSULTANT"):
         raise HTTPException(status_code=403, detail="Not authorized")
 
-    # Parse dates if provided
+    # Parse dates if provided (normalize naive datetimes to UTC so mixed
+    # aware/naive boundaries never raise TypeError on comparison).
     start_dt = None
     end_dt = None
     if start_date:
         try:
             start_dt = datetime.datetime.fromisoformat(start_date.replace('Z', '+00:00'))
+            if start_dt.tzinfo is None:
+                start_dt = start_dt.replace(tzinfo=datetime.timezone.utc)
         except ValueError:
             pass
     if end_date:
         try:
             end_dt = datetime.datetime.fromisoformat(end_date.replace('Z', '+00:00'))
+            if end_dt.tzinfo is None:
+                end_dt = end_dt.replace(tzinfo=datetime.timezone.utc)
         except ValueError:
             pass
 
@@ -305,27 +310,44 @@ async def get_admin_reports(
     if has_prev:
         _span = end_dt - start_dt
         _p_start, _p_end = start_dt - _span, start_dt
-        try:
-            prev_ge_clauses = [
-                "(status_desc IN ('Parsed', 'Parsed - NR', 'Parsed - Dup')"
-                " OR (status_desc IS NULL AND processed = true))",
-                "COALESCE(fetched_at, date) >= :p_start",
-                "COALESCE(fetched_at, date) < :p_end",
-            ]
-            prev_ge_params = {"p_start": _p_start, "p_end": _p_end}
-            prev_ge_where = " AND ".join(prev_ge_clauses)
-            prev_emails_processed = (
-                await db.execute(text(f"SELECT COUNT(*) FROM gmail_emails WHERE {prev_ge_where}"), prev_ge_params)
-            ).scalar_one() or 0
-        except Exception:
-            await db.rollback()
-            prev_emails_processed = (await db.execute(
-                select(func.count()).select_from(Email).where(
-                    Email.parse_status == 'PARSED',
-                    Email.received_at >= _p_start,
-                    Email.received_at < _p_end,
-                )
-            )).scalar_one() or 0
+        if current_user.role in ("ADMIN", "RECRUITER"):
+            _prev_p = dict(_p)
+            _prev_p.pop("rr_start", None)
+            _prev_p.pop("rr_end", None)
+            _prev_p["p_start"] = _p_start
+            _prev_p["p_end"] = _p_end
+            _prev_row = (await db.execute(text(f"""
+                SELECT
+                    COUNT(*) FILTER (WHERE NOT {_priv_sql}) AS pub,
+                    COUNT(*) FILTER (WHERE {_priv_sql} AND {_own_sql}) AS priv
+                FROM gmail_emails ge
+                WHERE ge.status_desc = 'Parsed'
+                  AND ge.date >= :p_start
+                  AND ge.date < :p_end
+            """), _prev_p)).one()
+            prev_emails_processed = int(_prev_row.pub or 0) + int(_prev_row.priv or 0)
+        else:
+            try:
+                prev_ge_clauses = [
+                    "(status_desc IN ('Parsed', 'Parsed - NR', 'Parsed - Dup')"
+                    " OR (status_desc IS NULL AND processed = true))",
+                    "COALESCE(fetched_at, date) >= :p_start",
+                    "COALESCE(fetched_at, date) < :p_end",
+                ]
+                prev_ge_params = {"p_start": _p_start, "p_end": _p_end}
+                prev_ge_where = " AND ".join(prev_ge_clauses)
+                prev_emails_processed = (
+                    await db.execute(text(f"SELECT COUNT(*) FROM gmail_emails WHERE {prev_ge_where}"), prev_ge_params)
+                ).scalar_one() or 0
+            except Exception:
+                await db.rollback()
+                prev_emails_processed = (await db.execute(
+                    select(func.count()).select_from(Email).where(
+                        Email.parse_status == 'PARSED',
+                        Email.received_at >= _p_start,
+                        Email.received_at < _p_end,
+                    )
+                )).scalar_one() or 0
 
     cur_cond = []
     if start_dt:
@@ -477,6 +499,10 @@ async def get_admin_reports(
         # member (recruiter/admin) who actually sent it. Application.recruiter_id
         # (set in phase7.py's confirm_send whenever a RECRUITER sends) is
         # the real sender attribution — use that instead.
+        # Attribute each SENT application to Application.recruiter_id when
+        # present, falling back to Consultant.user_id when recruiter_id is NULL
+        # (e.g. consultant-initiated or queued sends without recruiter_id).
+        actor_user_id = func.coalesce(Application.recruiter_id, Consultant.user_id)
         stats_query = (
             select(
                 User.id.label("user_id"),
@@ -486,7 +512,9 @@ async def get_admin_reports(
                 func.max(Application.sent_at).label("last_app_sent"),
                 func.min(Application.sent_at).label("first_app_sent"),
             )
-            .join(Application, Application.recruiter_id == User.id)
+            .select_from(Application)
+            .outerjoin(Consultant, Consultant.id == Application.consultant_id)
+            .join(User, User.id == actor_user_id)
             .where(Application.status == "SENT")
             .group_by(User.id, User.full_name, User.role)
         )
@@ -511,6 +539,7 @@ async def get_admin_reports(
                 EmailQueue.sent_by_user_id.label("user_id"),
                 func.count(EmailQueue.id).label("email_count"),
                 func.max(EmailQueue.updated_at).label("last_email_sent"),
+                func.min(EmailQueue.updated_at).label("first_email_sent"),
             )
             .where(EmailQueue.status == "SENT", EmailQueue.sent_by_user_id.is_not(None))
             .group_by(EmailQueue.sent_by_user_id)
@@ -528,20 +557,40 @@ async def get_admin_reports(
         _email_rows = (await db.execute(emails_query)).all()
         emails_by_user = {row.user_id: row.email_count for row in _email_rows}
         last_email_by_user = {row.user_id: row.last_email_sent for row in _email_rows}
+        first_email_by_user = {row.user_id: row.first_email_sent for row in _email_rows}
 
-        for row in user_stats:
+        app_by_user = {row.user_id: row for row in user_stats}
+        email_only_ids = [uid for uid in emails_by_user if uid not in app_by_user]
+        extra_users: dict[int, tuple[str, str]] = {}
+        if email_only_ids:
+            u_rows = (await db.execute(
+                select(User.id, User.full_name, User.role).where(User.id.in_(email_only_ids))
+            )).all()
+            extra_users = {uid: (name or "Unknown User", role or "") for uid, name, role in u_rows}
+
+        all_user_ids = list(app_by_user.keys()) + [uid for uid in email_only_ids if uid in extra_users]
+        for uid in all_user_ids:
+            app_row = app_by_user.get(uid)
+            user_name = (app_row.user_name or "Unknown User") if app_row else extra_users[uid][0]
+            user_role = (app_row.user_role or "") if app_row else extra_users[uid][1]
+            app_count = app_row.app_count if app_row else 0
+            last_app_sent = app_row.last_app_sent if app_row else None
+            first_app_sent = app_row.first_app_sent if app_row else None
             applications_per_user.append(UserReportStat(
-                user_id=row.user_id,
-                user_name=row.user_name or "Unknown User",
-                user_role=row.user_role or "",
-                applications_sent=row.app_count,
-                emails_sent=emails_by_user.get(row.user_id, 0),
+                user_id=uid,
+                user_name=user_name,
+                user_role=user_role,
+                applications_sent=app_count,
+                emails_sent=emails_by_user.get(uid, 0),
                 last_sent_at=max(
-                    (t for t in (row.last_app_sent, last_email_by_user.get(row.user_id)) if t is not None),
+                    (t for t in (last_app_sent, last_email_by_user.get(uid)) if t is not None),
                     default=None,
                 ),
-                first_sent_at=row.first_app_sent,
-                is_current_user=(row.user_id == current_user.id),
+                first_sent_at=min(
+                    (t for t in (first_app_sent, first_email_by_user.get(uid)) if t is not None),
+                    default=None,
+                ),
+                is_current_user=(uid == current_user.id),
             ))
 
         # Role group first, then earliest first application in the period.

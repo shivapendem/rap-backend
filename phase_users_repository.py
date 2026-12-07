@@ -149,9 +149,13 @@ class ConsultantRepository:
         return result.scalars().first()
 
     @staticmethod
-    async def list_all(db: AsyncSession, limit: int = 200) -> List[Consultant]:
+    async def list_all(
+        db: AsyncSession,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[Consultant]:
         from sqlalchemy.orm import defer
-        result = await db.execute(
+        query = (
             select(Consultant)
             .options(
                 defer(Consultant.base_resume_text),
@@ -160,8 +164,12 @@ class ConsultantRepository:
                 defer(Consultant.base_resume_file_path),
             )
             .order_by(Consultant.full_name.asc())
-            .limit(limit)
         )
+        if offset > 0:
+            query = query.offset(offset)
+        if limit is not None:
+            query = query.limit(limit)
+        result = await db.execute(query)
         return list(result.scalars().all())
 
     @staticmethod

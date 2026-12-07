@@ -114,17 +114,19 @@ def _matching_snapshot(c: Optional[Consultant]):
 
 
 def _after_consultant_save(consultant_id: int, rematch: bool = False) -> None:
-    """PERF: base resume rebuild runs in the background after commit — the save
-    replies immediately. Matching is NOT triggered here. Never fails the save."""
+    """PERF: base resume rebuild (and optional rematch) run in the background
+    after commit — the save replies immediately. Never fails the save."""
     try:
-        from phase3 import _trigger_base_resume_sync
+        from phase3 import _trigger_base_resume_sync, _trigger_consultant_rematch
         _trigger_base_resume_sync(consultant_id)
+        if rematch:
+            _trigger_consultant_rematch(consultant_id)
     except Exception:
         # Still never fails the save (it is already committed) -- but no longer
         # silent: a failure here means the base resume sync was NOT queued.
         import logging
         logging.getLogger(__name__).exception(
-            "Could not queue background base-resume sync for consultant_id=%s",
+            "Could not queue background post-save tasks for consultant_id=%s",
             consultant_id,
         )
 
@@ -175,7 +177,11 @@ async def _consultant_to_dto(db: AsyncSession, c: Consultant) -> ConsultantAdmin
             last_login_at, resume_info = user_row
 
         resumes_result = await db.execute(
-            select(func.count()).select_from(Resume).where(Resume.user_id == c.user_id, Resume.status.notin_(("ai_queued", "ai_running", "ai_failed")))  # pylint: disable=not-callable  # pyright: ignore[reportOptionalCall, reportCallIssue]
+            select(func.count()).select_from(Resume).where(
+                Resume.user_id == c.user_id,
+                Resume.deleted_at.is_(None),
+                Resume.status.notin_(("ai_queued", "ai_running", "ai_failed")),
+            )  # pylint: disable=not-callable  # pyright: ignore[reportOptionalCall, reportCallIssue]
         )
         total_resumes_generated = resumes_result.scalar_one() or 0
 
@@ -202,7 +208,11 @@ async def _consultant_to_dto(db: AsyncSession, c: Consultant) -> ConsultantAdmin
     if c.user_id:
         latest_resume_result = await db.execute(
             select(Resume.ats_score)
-            .where(Resume.user_id == c.user_id, Resume.ats_score.isnot(None))
+            .where(
+                Resume.user_id == c.user_id,
+                Resume.deleted_at.is_(None),
+                Resume.ats_score.isnot(None),
+            )
             .order_by(Resume.created_at.desc())
             .limit(1)
         )
@@ -330,6 +340,7 @@ async def _consultants_to_dtos_bulk(db: AsyncSession, consultants: List[Consulta
             select(Resume.user_id, func.count())
             .where(
                 Resume.user_id.in_(user_ids),
+                Resume.deleted_at.is_(None),
                 # AI tailoring jobs (queued/running/failed) aren't resumes yet.
                 Resume.status.notin_(("ai_queued", "ai_running", "ai_failed")),
             )
@@ -353,7 +364,11 @@ async def _consultants_to_dtos_bulk(db: AsyncSession, consultants: List[Consulta
     if user_ids:
         ats_rows = (await db.execute(
             select(Resume.user_id, Resume.ats_score, Resume.created_at)
-            .where(Resume.user_id.in_(user_ids), Resume.ats_score.isnot(None))
+            .where(
+                Resume.user_id.in_(user_ids),
+                Resume.deleted_at.is_(None),
+                Resume.ats_score.isnot(None),
+            )
             .order_by(Resume.created_at.desc())
         )).all()
         for uid, score, _created in ats_rows:
@@ -678,6 +693,9 @@ class UserService:
             raise HTTPException(status_code=404, detail="User not found")
 
         await UserRepository.soft_delete(db, user)
+        consultant = await ConsultantRepository.get_by_user_id(db, user.id)
+        if consultant is not None and consultant.status != "INACTIVE":
+            consultant.status = "INACTIVE"
 
         await log_action(
             db, "USER_DELETED",
@@ -841,8 +859,12 @@ def _skills_to_list(value: Optional[str]) -> List[str]:
 class ConsultantAssignmentService:
 
     @staticmethod
-    async def list_consultants(db: AsyncSession) -> List[ConsultantAdminRowDTO]:
-        consultants = await ConsultantRepository.list_all(db)
+    async def list_consultants(
+        db: AsyncSession,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[ConsultantAdminRowDTO]:
+        consultants = await ConsultantRepository.list_all(db, limit=limit, offset=offset)
         return await _consultants_to_dtos_bulk(db, consultants)
 
     @staticmethod

@@ -481,7 +481,7 @@ SELECT
     (SELECT COUNT(*) FROM public.consultants WHERE status = 'ACTIVE') AS active_consultants,
     (SELECT COUNT(*) FROM public.generated_resumes WHERE is_final = TRUE) AS resumes_generated,
     (SELECT COUNT(*) FROM public.applications WHERE status = 'SENT') AS applications_sent,
-    (SELECT COUNT(*) FROM public.email_queue WHERE status IN ('QUEUED', 'RETRY', 'SENDING')) AS pending_queue,
+    (SELECT COUNT(*) FROM public.email_queue WHERE status IN ('QUEUED', 'PROCESSING')) AS pending_queue,
     (SELECT COUNT(*) FROM public.processing_errors WHERE status = 'OPEN' AND occurred_at >= (NOW() - INTERVAL '24 hours')) AS errors_24h,
     (SELECT COUNT(*) FROM public.audit_logs) AS total_audit_logs
 FROM (

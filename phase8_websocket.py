@@ -14,8 +14,11 @@ import asyncio
 from typing import Set
 from datetime import datetime, timezone
 from fastapi import WebSocket, WebSocketDisconnect, APIRouter
+from sqlalchemy import select
 
 from auth import decode_access_token
+from database import AsyncSessionLocal
+from models import User
 
 logger = logging.getLogger("rap.websocket")
 
@@ -59,6 +62,15 @@ async def admin_live(websocket: WebSocket):
         user = decode_access_token(token)
         if user.get("role") != "ADMIN":
             await websocket.send_text(json.dumps({"error": "Admin role required"}))
+            await websocket.close(code=4003)
+            return
+        email = user.get("sub")
+        async with AsyncSessionLocal() as db:
+            db_user = (
+                await db.execute(select(User).where(User.email == email))
+            ).scalars().first()
+        if not db_user or not db_user.is_authorized or db_user.role != "ADMIN":
+            await websocket.send_text(json.dumps({"error": "Admin access revoked or unauthorized"}))
             await websocket.close(code=4003)
             return
     except Exception as e:
