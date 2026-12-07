@@ -371,4 +371,44 @@ def _coerce_skills_list(value) -> list:
     return []
 
 
-__all__ = ['_VALID_WORK_MODES', '_VALID_EMPLOYMENT_TYPES', '_VALID_REQUIREMENT_STATUSES', '_MAX_SEARCH_LENGTH', '_MAX_FILTER_LENGTH', '_WORK_MODE_TITLE_CASE', '_status_in', '_require_role', '_validate_work_mode', '_validate_employment_type', '_validate_status', '_validate_search_text', '_validate_filter_text', '_validate_consultant_id_exists', '_validate_requirement_id_exists', '_validate_vendor_email', '_work_mode_for_consultant', '_work_mode_for_recruiter', '_employment_types_for_consultant', '_employment_types_for_recruiter', '_match_status_to_consultant_requirement_status', '_match_status_to_recruiter_requirement_status', '_parse_vendor_contact', '_get_consultant_for_user', '_check_apply_eligibility', '_coerce_skills_list']
+_ws_connections: dict[WebSocket, dict] = {}
+
+
+def _ws_can_receive(meta: dict, event_type: str, payload: dict) -> bool:
+    role = meta.get("role")
+    if role == "ADMIN":
+        return True
+    target_cid = payload.get("consultant_id") if isinstance(payload, dict) else None
+    if role == "RECRUITER":
+        if target_cid is not None:
+            return target_cid in meta.get("assigned_consultant_ids", set())
+        return event_type in ("new_requirement", "requirement_assigned")
+    if role == "CONSULTANT":
+        own_cid = meta.get("consultant_id")
+        return own_cid is not None and target_cid == own_cid
+    return False
+
+
+async def _broadcast_event(event_type: str, payload: dict):
+    """
+    Broadcast event to authorized connected WebSocket clients scoped by role/ownership.
+    """
+    message = json.dumps({
+        "event": event_type,
+        "payload": payload,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    })
+
+    dead = []
+    for ws, meta in list(_ws_connections.items()):
+        if not _ws_can_receive(meta, event_type, payload):
+            continue
+        try:
+            await ws.send_text(message)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        _ws_connections.pop(ws, None)
+
+
+__all__ = ['_VALID_WORK_MODES', '_VALID_EMPLOYMENT_TYPES', '_VALID_REQUIREMENT_STATUSES', '_MAX_SEARCH_LENGTH', '_MAX_FILTER_LENGTH', '_WORK_MODE_TITLE_CASE', '_status_in', '_require_role', '_validate_work_mode', '_validate_employment_type', '_validate_status', '_validate_search_text', '_validate_filter_text', '_validate_consultant_id_exists', '_validate_requirement_id_exists', '_validate_vendor_email', '_work_mode_for_consultant', '_work_mode_for_recruiter', '_employment_types_for_consultant', '_employment_types_for_recruiter', '_match_status_to_consultant_requirement_status', '_match_status_to_recruiter_requirement_status', '_parse_vendor_contact', '_get_consultant_for_user', '_check_apply_eligibility', '_coerce_skills_list', '_ws_connections', '_ws_can_receive', '_broadcast_event']

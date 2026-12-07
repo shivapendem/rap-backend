@@ -39,8 +39,8 @@ from list_normalize import dedupe_csv, dedupe_list
 
 logger = logging.getLogger("phase3")
 from .schemas import (
-    EducationEntryResponse, ExperienceResponse, ProfileResponse,
-    normalize_preferred_locations,
+    EducationEntryResponse, ExperienceMonthYear, ExperienceResponse, ProfileResponse,
+    normalize_preferred_locations, normalize_preferred_locations_or_none,
 )
 
 _base_sync_in_progress: set[int] = set()

@@ -18,6 +18,7 @@ from database import get_db
 from auth import decode_access_token, get_current_user
 from models import (
     Application,
+    ApplicationsDetailView,
     AuditLog,
     ProcessingError,
     ManualReviewQueue,

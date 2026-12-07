@@ -15,9 +15,6 @@ from phase5_pkg.consultant_routes import (  # noqa: F401
 )
 from phase5_pkg.recruiter_routes import (  # noqa: F401
     router as _recruiter_router,
-    _ws_connections,
-    _ws_can_receive,
-    _broadcast_event,
     get_all_requirements_for_recruiter,
     get_consultant_requirements_for_recruiter,
     get_requirement_detail,

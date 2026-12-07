@@ -30,7 +30,11 @@ from contact_format import format_us_phone, normalize_linkedin_url
 from permission_service import RECRUITER_CAN_TARGET_ANY_CONSULTANT
 from .schemas import *
 from .helpers import *
-from .text_parser import _deep_extract_text_from_docx
+from .text_parser import (
+    _deep_extract_text_from_docx,
+    _heuristic_parse_resume_text,
+    _generic_parse_resume_text,
+)
 
 router = APIRouter()
 

@@ -30,6 +30,7 @@ from .schemas import *
 from .helpers import (
     APP_TIMEZONE,
     _CST_ZONE,
+    _health_log,
     require_admin, format_large_number,
     get_api_latency_5m, _traffic_light, _queue_depth, _db_connection_usage,
 )

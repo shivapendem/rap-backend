@@ -314,6 +314,7 @@ async def _build_resume_info(
         # Same Professional Summary the Base Resume shows
         # (build_base_resume_content) — generated resume reuses it as-is.
         if not resume_info.get("summary"):
+            from .text_parser import _build_base_career_objective
             resume_info["summary"] = _build_base_career_objective(consultant)
 
     return resume_info
