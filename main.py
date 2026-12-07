@@ -648,7 +648,7 @@ async def login(
             metadata={"full_name": user.full_name, "email": user.email, "role": user.role},
         )
     except Exception as e:
-        logger.warning(f"[login-audit] FAILED: {e}")
+        print(f"[login-audit] FAILED: {e}")
 
     await db.commit()
 
@@ -914,7 +914,7 @@ async def google_login(
             detail="Unable to verify Google id_token signature at this time",
         )
     except jwt.PyJWTError as exc:
-        logger.warning(f"[google-login] id_token verification failed: {exc!r}")
+        print(f"[google-login] id_token verification failed: {exc!r}")
         raise HTTPException(status_code=401, detail="Invalid Google id_token")
 
     if decoded.get("email_verified") is False:
