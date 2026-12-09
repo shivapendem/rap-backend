@@ -737,23 +737,10 @@ async def retry_failed_application(
     if not item:
         raise HTTPException(status_code=404, detail="The original email is no longer in the queue, so it can't be retried")
 
-    item.status = "QUEUED"
-    item.status_text = None
-    item.scheduled_at = datetime.now(timezone.utc)
-    app.status = "QUEUED"
-    app.error_message = None
-
-    # The failed send had put the match back to MATCHING; it is being
-    # applied again, so mark it APPLIED like the normal queue flow does.
-    match = (await db.execute(
-        select(RequirementConsultantMatch).where(
-            RequirementConsultantMatch.consultant_id == app.consultant_id,
-            RequirementConsultantMatch.requirement_id == app.requirement_id,
-            RequirementConsultantMatch.status == "MATCHING",
-        )
-    )).scalars().first()
-    if match:
-        match.status = "APPLIED"
+    # Same re-queue as the Email Queue's Retry (queue item QUEUED, application
+    # QUEUED, match back to APPLIED), so both screens behave identically.
+    from email_queue import requeue_failed_queue_item
+    await requeue_failed_queue_item(db, item, app)
 
     await db.commit()
     return {"success": True, "message": "Queued again. It will be sent shortly."}
