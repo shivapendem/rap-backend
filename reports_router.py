@@ -584,7 +584,8 @@ async def get_admin_reports(
                 is_current_user=(uid == current_user.id),
             ))
 
-        # Role group first, then earliest first application in the period.
+        # Admin -> Recruiter -> Consultant; inside each role, most
+        # applications sent first (see _sort_user_activity).
         applications_per_user = _sort_user_activity(applications_per_user)
 
     return AdminReportResponse(
