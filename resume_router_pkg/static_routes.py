@@ -1355,13 +1355,21 @@ async def download_base_resume(
             )).scalars().first()
             if not target_consultant:
                 raise HTTPException(status_code=404, detail="Consultant not found")
+            # BUG FIX ("selecting Base Resume as an unassigned recruiter
+            # shows 'Consultant not assigned to this recruiter', but
+            # generated/uploaded resumes attach fine"): this used its own
+            # hard-coded active-RecruiterConsultant check, ignoring
+            # RECRUITER_CAN_TARGET_ANY_CONSULTANT. Every other Apply-flow
+            # endpoint (list, /base/content, /base/text, resume download)
+            # goes through _recruiter_target_scope(), which honours that
+            # flag. Use the same rule here so they all agree; with the
+            # flag off it falls back to the active-assignment rule.
             allowed = (await db.execute(
-                select(RecruiterConsultant).where(
-                    RecruiterConsultant.recruiter_id == current_user.id,
-                    RecruiterConsultant.consultant_id == target_consultant.id,
-                    RecruiterConsultant.is_active == True,
+                select(Consultant.id).where(
+                    Consultant.id == target_consultant.id,
+                    _recruiter_target_scope(current_user.id),
                 )
-            )).scalars().first()
+            )).scalar_one_or_none()
             if not allowed:
                 raise HTTPException(status_code=403, detail="Consultant not assigned to this recruiter")
             target_user_id = user_id
@@ -1770,4 +1778,3 @@ async def get_consultants_for_resumes(
             query = query.where(Consultant.id.in_(matched_consultant_ids))
         results = (await db.execute(query.options(*_lite))).all()
         return await _with_applied_flag(db, requirement_id, [map_user_consultant(u, c) for u, c in results], matched_ids=_matched_set)
-
