@@ -273,23 +273,44 @@ async def email_intake_chart(
     # 7 days including today (today and 6 previous days)
     start_date = today - timedelta(days=6)
     
-    # Aggregate directly in SQL by configured app timezone day instead of transferring tens of thousands of rows
+    # BUG FIX (wrong intake counts): this was dated by COALESCE(fetched_at,
+    # date) — when the cron FETCHED the email — and counted only the raw
+    # status_desc. Everything else (Emails Ingested Today card, Gmail
+    # Ingestion page, Reporting "Requirements Received") dates by the
+    # email's own `date` and uses the Gmail page's status rule, so the
+    # chart never matched them (e.g. today's bar 9,298 vs the card 9,282;
+    # weekend mail landed on Monday's bar). Now: same date column, same
+    # day boundaries (app timezone), same status rule as
+    # phase2's gmail status counts:
+    #   Parsed  = 'Parsed', or Pending/blank that already has a requirement / processed
+    #   Pending = Pending/blank with no requirement yet and not processed
+    #   Parsed - NR / Parsed - Dup / Failed = their status as-is
     res = await db.execute(
         text("""
-            SELECT 
-                to_char(COALESCE(fetched_at, date) AT TIME ZONE :app_tz, 'YYYY-MM-DD') AS day_key,
-                COUNT(*) FILTER (WHERE status_desc = 'Parsed') AS parsed,
-                COUNT(*) FILTER (WHERE status_desc = 'Parsed - NR') AS parsed_nr,
-                COUNT(*) FILTER (WHERE status_desc = 'Parsed - Dup') AS parsed_dup,
-                COUNT(*) FILTER (WHERE status_desc = 'Failed') AS failed,
-                COUNT(*) FILTER (WHERE status_desc = 'Pending') AS pending,
-                COUNT(*) FILTER (WHERE status_desc IS NULL AND processed = true) AS fallback_parsed,
-                COUNT(*) FILTER (WHERE status_desc IS NULL AND (processed IS NULL OR processed = false)) AS fallback_pending
-            FROM gmail_emails
-            WHERE COALESCE(fetched_at, date) >= :start
-            GROUP BY 1
+            SELECT
+                t.day_key,
+                COUNT(*) FILTER (WHERE t.status_desc = 'Parsed' OR (t.is_open AND t.is_done)) AS parsed,
+                COUNT(*) FILTER (WHERE t.status_desc = 'Parsed - NR') AS parsed_nr,
+                COUNT(*) FILTER (WHERE t.status_desc = 'Parsed - Dup') AS parsed_dup,
+                COUNT(*) FILTER (WHERE t.status_desc = 'Failed') AS failed,
+                COUNT(*) FILTER (WHERE t.is_open AND NOT t.is_done) AS pending
+            FROM (
+                SELECT
+                    to_char(ge.date AT TIME ZONE :app_tz, 'YYYY-MM-DD') AS day_key,
+                    ge.status_desc,
+                    (ge.status_desc IS NULL OR ge.status_desc = 'Pending') AS is_open,
+                    (COALESCE(ge.processed, false) = true
+                     OR EXISTS (SELECT 1 FROM requirements r WHERE r.raw_email_id = ge.id)) AS is_done
+                FROM gmail_emails ge
+                WHERE ge.date >= :start AND ge.date < :end
+            ) t
+            GROUP BY t.day_key
         """),
-        {"start": start_date.astimezone(zoneinfo.ZoneInfo("UTC")), "app_tz": APP_TIMEZONE}
+        {
+            "start": start_date.astimezone(zoneinfo.ZoneInfo("UTC")),
+            "end": (today + timedelta(days=1)).astimezone(zoneinfo.ZoneInfo("UTC")),
+            "app_tz": APP_TIMEZONE,
+        }
     )
     rows = res.mappings().all()
     
@@ -306,11 +327,11 @@ async def email_intake_chart(
             continue
             
         bucket = days[day_key]
-        bucket.Parsed = int(row.get("parsed") or 0) + int(row.get("fallback_parsed") or 0)
+        bucket.Parsed = int(row.get("parsed") or 0)
         bucket.Parsed_NR = int(row.get("parsed_nr") or 0)
         bucket.Parsed_Dup = int(row.get("parsed_dup") or 0)
         bucket.Failed = int(row.get("failed") or 0)
-        bucket.Pending = int(row.get("pending") or 0) + int(row.get("fallback_pending") or 0)
+        bucket.Pending = int(row.get("pending") or 0)
 
     return list(days.values())
 

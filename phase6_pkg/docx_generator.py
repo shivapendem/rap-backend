@@ -420,6 +420,83 @@ def _generate_docx(resume_data: dict, output_path: Path, template: str = "classi
                     box_border.append(edge)
                 obj_p._p.get_or_add_pPr().append(box_border)
 
+    # 3. TECHNICAL PROFICIENCIES — after Professional Summary, before
+    # Experience (order: Summary, Skills, Experience, Education,
+    # Certifications — same as the View/Edit preview). Rendered as a real bordered table (was a
+    # colon-padded bullet list before, which is why it looked nothing
+    # like the bordered category/skills table shown in the preview).
+    tech_profs = resume_data.get("technical_proficiencies", [])
+    skills_list = resume_data.get("skills", [])
+    if tech_profs or skills_list:
+        add_section_header("TECHNICAL PROFICIENCIES:")
+        if tech_profs and isinstance(tech_profs, list) and cfg["skills"] in ("table", "zebra"):
+            is_zebra = cfg["skills"] == "zebra"
+            table = doc.add_table(rows=0, cols=2)
+            # BUG FIX: this always applied "Table Grid" (visible borders)
+            # regardless of template — but compact's scoped CSS removes
+            # table borders too (`.tpl-compact table, .tpl-compact table
+            # td { border: none }`), same as modern, and timeline's
+            # "zebra" style (`border-collapse`, no border classes at all)
+            # never had a grid to begin with. Only classic/executive/etc.
+            # (which use a real bordered <table>) keep "Table Grid".
+            if not (skills_table_borderless or is_zebra):
+                table.style = "Table Grid"
+            table.autofit = False
+            # ALIGNMENT FIX: was 1.9" + 4.6" = 6.5", but the text area is
+            # 7.0" (8.5" page, 0.75" margins) — the table stopped short of
+            # the right margin. Second column now takes the rest of the width.
+            _sec_t = doc.sections[0]
+            _skills_w = (_sec_t.page_width - _sec_t.left_margin - _sec_t.right_margin) - Inches(1.9)
+            table.columns[0].width = Inches(1.9)
+            table.columns[1].width = _skills_w
+            for idx, tp in enumerate(tech_profs):
+                cat = tp.get("category", "Skills")
+                # BUG FIX: skills can now be a list of {"name","isPrimary"}
+                # dicts (per-skill tier tag), not just plain strings —
+                # ", ".join(...) crashed on dict items. Extract the
+                # display name regardless of shape; the DOCX itself never
+                # needs to show the tier, only the skill name.
+                _raw_skills = tp.get("skills", [])
+                skills_val = ", ".join(
+                    (s.get("name", "") if isinstance(s, dict) else str(s)) for s in _raw_skills
+                ) if isinstance(_raw_skills, list) else str(_raw_skills or "")
+                row = table.add_row()
+                cell_cat, cell_skills = row.cells
+                cell_cat.width = Inches(1.9)
+                cell_skills.width = _skills_w
+                r_cat = cell_cat.paragraphs[0].add_run(cat)
+                r_cat.bold = True
+                r_cat.font.size = Pt(9)
+                if tint_bg_hex:
+                    cat_shd = OxmlElement('w:shd')
+                    cat_shd.set(qn('w:val'), 'clear')
+                    cat_shd.set(qn('w:fill'), tint_bg_hex)
+                    cell_cat._tc.get_or_add_tcPr().append(cat_shd)
+                elif is_zebra and idx % 2 == 0:
+                    # BUG FIX: "zebra" (timeline template) never had its
+                    # namesake alternating-row shading — it fell through
+                    # to the plain table branch and looked identical to
+                    # "table". Matches the frontend's `bg-slate-100` on
+                    # even rows.
+                    for cell in (cell_cat, cell_skills):
+                        row_shd = OxmlElement('w:shd')
+                        row_shd.set(qn('w:val'), 'clear')
+                        row_shd.set(qn('w:fill'), 'F1F5F9')
+                        cell._tc.get_or_add_tcPr().append(row_shd)
+                if tint_text_hex:
+                    r_cat.font.color.rgb = RGBColor.from_string(tint_text_hex)
+                r_sk = cell_skills.paragraphs[0].add_run(skills_val)
+                r_sk.font.size = Pt(9)
+            # Spacer after the table so the next section header isn't
+            # crammed against it.
+            spacer = doc.add_paragraph()
+            spacer.paragraph_format.space_after = Pt(4)
+        elif skills_list:
+            p_sk = doc.add_paragraph(style="List Bullet")
+            r_cat = p_sk.add_run(f"{'Core Skills':<25} : ")
+            r_cat.bold = True
+            p_sk.add_run(", ".join(skills_list))
+
     # 4. EXPERIENCE — layout per job:
     #     Client – Location                         (bold)
     #     Role                         Start – End  (bold, dates right-aligned)
@@ -518,83 +595,6 @@ def _generate_docx(resume_data: dict, output_path: Path, template: str = "classi
                 _bold_line("Roles & Responsibilities")
                 for bullet in bullets:
                     add_formatted_paragraph(bullet, style="List Bullet")
-
-    # 3. TECHNICAL PROFICIENCIES — after Experience (same order as the View/Edit preview); was right after Career
-    # Objective and before Experience, to match the web preview/editor's
-    # section order. Rendered as a real bordered table (was a
-    # colon-padded bullet list before, which is why it looked nothing
-    # like the bordered category/skills table shown in the preview).
-    tech_profs = resume_data.get("technical_proficiencies", [])
-    skills_list = resume_data.get("skills", [])
-    if tech_profs or skills_list:
-        add_section_header("TECHNICAL PROFICIENCIES:")
-        if tech_profs and isinstance(tech_profs, list) and cfg["skills"] in ("table", "zebra"):
-            is_zebra = cfg["skills"] == "zebra"
-            table = doc.add_table(rows=0, cols=2)
-            # BUG FIX: this always applied "Table Grid" (visible borders)
-            # regardless of template — but compact's scoped CSS removes
-            # table borders too (`.tpl-compact table, .tpl-compact table
-            # td { border: none }`), same as modern, and timeline's
-            # "zebra" style (`border-collapse`, no border classes at all)
-            # never had a grid to begin with. Only classic/executive/etc.
-            # (which use a real bordered <table>) keep "Table Grid".
-            if not (skills_table_borderless or is_zebra):
-                table.style = "Table Grid"
-            table.autofit = False
-            # ALIGNMENT FIX: was 1.9" + 4.6" = 6.5", but the text area is
-            # 7.0" (8.5" page, 0.75" margins) — the table stopped short of
-            # the right margin. Second column now takes the rest of the width.
-            _sec_t = doc.sections[0]
-            _skills_w = (_sec_t.page_width - _sec_t.left_margin - _sec_t.right_margin) - Inches(1.9)
-            table.columns[0].width = Inches(1.9)
-            table.columns[1].width = _skills_w
-            for idx, tp in enumerate(tech_profs):
-                cat = tp.get("category", "Skills")
-                # BUG FIX: skills can now be a list of {"name","isPrimary"}
-                # dicts (per-skill tier tag), not just plain strings —
-                # ", ".join(...) crashed on dict items. Extract the
-                # display name regardless of shape; the DOCX itself never
-                # needs to show the tier, only the skill name.
-                _raw_skills = tp.get("skills", [])
-                skills_val = ", ".join(
-                    (s.get("name", "") if isinstance(s, dict) else str(s)) for s in _raw_skills
-                ) if isinstance(_raw_skills, list) else str(_raw_skills or "")
-                row = table.add_row()
-                cell_cat, cell_skills = row.cells
-                cell_cat.width = Inches(1.9)
-                cell_skills.width = _skills_w
-                r_cat = cell_cat.paragraphs[0].add_run(cat)
-                r_cat.bold = True
-                r_cat.font.size = Pt(9)
-                if tint_bg_hex:
-                    cat_shd = OxmlElement('w:shd')
-                    cat_shd.set(qn('w:val'), 'clear')
-                    cat_shd.set(qn('w:fill'), tint_bg_hex)
-                    cell_cat._tc.get_or_add_tcPr().append(cat_shd)
-                elif is_zebra and idx % 2 == 0:
-                    # BUG FIX: "zebra" (timeline template) never had its
-                    # namesake alternating-row shading — it fell through
-                    # to the plain table branch and looked identical to
-                    # "table". Matches the frontend's `bg-slate-100` on
-                    # even rows.
-                    for cell in (cell_cat, cell_skills):
-                        row_shd = OxmlElement('w:shd')
-                        row_shd.set(qn('w:val'), 'clear')
-                        row_shd.set(qn('w:fill'), 'F1F5F9')
-                        cell._tc.get_or_add_tcPr().append(row_shd)
-                if tint_text_hex:
-                    r_cat.font.color.rgb = RGBColor.from_string(tint_text_hex)
-                r_sk = cell_skills.paragraphs[0].add_run(skills_val)
-                r_sk.font.size = Pt(9)
-            # Spacer after the table so the next section header isn't
-            # crammed against it.
-            spacer = doc.add_paragraph()
-            spacer.paragraph_format.space_after = Pt(4)
-        elif skills_list:
-            p_sk = doc.add_paragraph(style="List Bullet")
-            r_cat = p_sk.add_run(f"{'Core Skills':<25} : ")
-            r_cat.bold = True
-            p_sk.add_run(", ".join(skills_list))
 
     # 5. KEY PROJECTS
     key_projects = resume_data.get("key_projects", [])
@@ -819,4 +819,3 @@ async def _generate_docx_to_s3(resume_data, template, consultant_id, requirement
     if not ok:
         raise RuntimeError(f"Spaces upload failed for {key}: {err[0] if err else 'unknown'}")
     return key
-

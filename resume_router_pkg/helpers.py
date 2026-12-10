@@ -37,7 +37,7 @@ _JD_SCORE_SKIP_KEYS = {"missing_skills", "generation_notes", "job_description", 
                        "jd_added", "ai_job", "generated_by"}
 
 
-AI_RESUME_MIN_BASE_MATCH = int(os.getenv("AI_RESUME_MIN_BASE_MATCH", "40"))
+AI_RESUME_MIN_BASE_MATCH = int(os.getenv("AI_RESUME_MIN_BASE_MATCH", "25"))
 # Resume rows in these states are AI jobs, not resumes — hidden from lists.
 AI_JOB_STATUSES = ("ai_queued", "ai_running", "ai_failed")
 # Too common as plain words to police in AI-written text.
@@ -313,16 +313,14 @@ async def _build_resume_info(
             resume_info["skills"] = [s.strip() for s in consultant.primary_skills.split(",") if s.strip()]
         # Same Professional Summary the Base Resume shows
         # (build_base_resume_content) — generated resume reuses it as-is.
-        if not resume_info.get("summary"):
-            from .text_parser import _build_base_career_objective
-            resume_info["summary"] = _build_base_career_objective(consultant)
+        # No saved summary = none on the generated resume either (no auto text).
 
     return resume_info
 
 
 async def _queue_ai_resume(request: "ResumeCreateRequest", target_user_id: int, resume_info: dict, db: AsyncSession,
                            current_user: Optional[User] = None):
-    """AI tailoring step 1 (backend, no AI): 40% gate on the BASE resume's JD
+    """AI tailoring step 1 (backend, no AI): 25% gate on the BASE resume's JD
     skill match, build the draft (real profile + JD skills in the skill
     table), save it as 'ai_queued' with everything the cron job needs."""
     if not request.requirement_id:

@@ -1077,6 +1077,9 @@ def augment_resume_with_jd_skills(
         lead = "Hands-on experience with" if not added_summary else "Also skilled in"
         tpl = f"{lead} {{skills}} for {purpose}."
         added_summary.append({"template": tpl, "skills": sk, "text": render(tpl, sk)})
+    # Base resume has no summary -> don't create one from added sentences.
+    if not _strip_tags(summary_text or "").strip():
+        added_summary = []
     style = summary_style(summary_text)
     for p in added_summary:
         p["style"] = style

@@ -23,45 +23,36 @@ class UserReportStat(BaseModel):
     # Most recent send (application or queued email) inside the selected
     # date range. Optional so older clients/rows are unaffected.
     last_sent_at: Optional[datetime.datetime] = None
-    # Earliest SENT application inside the selected date range. This is the
-    # primary sort key of the User Activity table (see _sort_user_activity).
+    # Earliest SENT application inside the selected date range (kept for
+    # clients; the User Activity order is by count — see _sort_user_activity).
     first_sent_at: Optional[datetime.datetime] = None
-    # True for the logged-in caller's own row — the frontend tags it "You"
-    # and the table lists it first.
+    # True for the logged-in caller's own row — the frontend tags it "You".
     is_current_user: bool = False
 
 
-# User Activity ordering: staff are grouped by role first
-# (Admin, then Recruiter, then Consultant), and inside each role the user whose
-# FIRST application in the selected period went out earliest comes first.
-# Not by count, not by name, not by Last Sent.
+# User Activity ordering: grouped by role (Admin, then Recruiter, then
+# Consultant); inside each role the user with the MOST applications sent in
+# the selected period comes first. Ties: more emails sent first, then name
+# A–Z, then user_id. The logged-in user's row is not pinned — it sits in its
+# place by count (the frontend still tags it "You").
 _ROLE_PRIORITY = {"ADMIN": 0, "RECRUITER": 1, "CONSULTANT": 2}
 
 
 def _sort_user_activity(rows: List["UserReportStat"]) -> List["UserReportStat"]:
-    """Deterministic order: role priority -> earliest first_sent_at -> user_id.
-
-    Users with no first_sent_at (no application activity) go after those with
-    activity inside their own role; unknown roles go after the three known
-    ones. user_id is the final tie-breaker so the order never flips between
-    refreshes.
-    """
-    _no_time = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+    """Deterministic order: role priority -> applications_sent (high to low)
+    -> emails_sent (high to low) -> name -> user_id. Unknown roles go after
+    the three known ones; user_id keeps the order stable between refreshes."""
 
     def _key(u: "UserReportStat"):
-        ts = u.first_sent_at
-        if ts is not None and ts.tzinfo is None:
-            ts = ts.replace(tzinfo=datetime.timezone.utc)
         return (
             _ROLE_PRIORITY.get((u.user_role or "").upper(), len(_ROLE_PRIORITY)),
-            ts is None,
-            ts or _no_time,
+            -int(u.applications_sent or 0),
+            -int(u.emails_sent or 0),
+            (u.user_name or "").strip().lower(),
             u.user_id,
         )
 
-    # Logged-in user's own row always first, then the role/time order above.
-    rows = sorted(rows, key=_key)
-    return [u for u in rows if u.is_current_user] + [u for u in rows if not u.is_current_user]
+    return sorted(rows, key=_key)
 
 
 class DailyActivity(BaseModel):

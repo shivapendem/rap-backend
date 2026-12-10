@@ -209,11 +209,9 @@ async def _call_ai_tailoring(
 
     resume_info = _build_profile_resume_info(consultant, experiences, user_resume_info)
 
-    # Professional Summary = base resume's summary as-is (same source/
-    # fallback as the Base Resume pane in resume_router).
-    from resume_router import _build_base_career_objective  # lazy: avoid circular import
-    base_summary = (user_resume_info or {}).get("summary") or ""
-    resume_info["summary"] = base_summary or _build_base_career_objective(consultant)
+    # Professional Summary = base resume's summary as-is (same source as the
+    # Base Resume pane in resume_router). None saved = no summary (no auto text).
+    resume_info["summary"] = (user_resume_info or {}).get("summary") or ""
 
     # ── Requirement context (preserves everything the old prompt carried) ──
     jd_context = f"""Role: {requirement.role}
@@ -571,4 +569,3 @@ async def _run_generation_pipeline(
         generated.id, ats_total, final_status, match.status, match.resume_status,
     )
     return generated
-

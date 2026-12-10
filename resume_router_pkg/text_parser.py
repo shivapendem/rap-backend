@@ -837,7 +837,9 @@ async def build_base_resume_content(
         if consultant.user_id:
             info_result = await db.execute(select(User.resume_info).where(User.id == consultant.user_id))
             resume_info = info_result.scalar_one_or_none() or {}
-    summary_text = resume_info.get("summary") or _build_base_career_objective(consultant)
+    # No auto-built summary: only the user's own saved summary. None saved =
+    # no Professional Summary section (resume starts with Technical Proficiencies).
+    summary_text = resume_info.get("summary") or ""
 
     # BUG FIX ("technical proficiencies want category type, not a flat
     # Primary/Secondary split"): this used to emit exactly two rows —
