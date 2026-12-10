@@ -1654,6 +1654,88 @@ async def update_email_queue_status(
     return {"success": True, "id": str(item.id), "status": item.status}
 
 
+async def requeue_failed_queue_item(db: AsyncSession, item, app=None) -> None:
+    """
+    Shared by the Email Queue retry (below) and the Applications Tracker
+    replay (phase5_pkg/recruiter_routes.py retry_failed_application), so a
+    retry behaves the same from both screens. Puts a FAILED queue item back
+    in the send queue for the existing worker, sends its application back
+    to QUEUED, and the match back to APPLIED (a failed send had put the
+    match back to MATCHING; it is being applied again). Does not commit and
+    does no access check: the caller does both.
+    `app` may be passed when the caller already loaded the application.
+    """
+    from models import Application, RequirementConsultantMatch
+
+    item.status = "QUEUED"
+    item.status_text = None
+    item.scheduled_at = datetime.now(timezone.utc)
+
+    if app is None and item.requirement_id:
+        app = (await db.execute(
+            select(Application).where(
+                Application.consultant_id == item.consultant_id,
+                Application.requirement_id == item.requirement_id,
+                Application.status == "FAILED",
+            )
+        )).scalars().first()
+    if app is not None:
+        app.status = "QUEUED"
+        app.error_message = None
+
+    if not item.requirement_id:
+        return
+
+    match_row = (await db.execute(
+        select(RequirementConsultantMatch).where(
+            RequirementConsultantMatch.consultant_id == item.consultant_id,
+            RequirementConsultantMatch.requirement_id == item.requirement_id,
+            RequirementConsultantMatch.status == "MATCHING",
+        )
+    )).scalars().first()
+    if match_row is not None:
+        match_row.status = "APPLIED"
+
+
+@router.post("/api/consultant/email-queue/{item_id:int}/retry")
+async def retry_failed_email_queue_item(
+    item_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Puts a FAILED email back in the send queue (Retry on the Email Queue
+    page and in the email detail popup). The existing queue worker sends it
+    again, so the normal send gap, attachments and status updates apply.
+    Admin and recruiter may retry any item; a consultant only their own
+    (same access rule as the other single-item endpoints).
+    Mirrors the Applications Tracker replay: the linked application goes
+    back to QUEUED and the match back to APPLIED, so the requirement does
+    not show as applied before the mail has actually been sent.
+    """
+    from models import EmailQueue
+
+    item = (await db.execute(
+        select(EmailQueue).where(EmailQueue.id == item_id)
+    )).scalars().first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Email queue item not found")
+    await _assert_email_queue_access(db, current_user, item)
+
+    if item.status != "FAILED":
+        raise HTTPException(status_code=400, detail="Only failed emails can be retried")
+
+    # Same duplicate guard as creating a new queue item: 409 if this
+    # consultant already has a SENT application (or another send still
+    # queued) for the same requirement.
+    await _assert_not_already_applied(db, item.requirement_id, item.consultant_id)
+
+    await requeue_failed_queue_item(db, item)
+
+    await db.commit()
+    return {"success": True, "id": str(item.id), "status": item.status, "message": "Queued again. It will be sent shortly."}
+
+
 @router.delete("/api/consultant/email-queue/{item_id:int}")
 async def delete_email_queue_item(
     item_id: int,
