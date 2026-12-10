@@ -269,6 +269,15 @@ async def describe_audit_rows(db: AsyncSession, rows) -> dict:
                     d["changes"] = [{"field": "Recruiter", "before": "—", "after": rec_name}]
             elif a == "USER_LOGIN":
                 d["verb"] = "signed in"
+            elif a == "APPLICATION_SENT":
+                # "Prasanna submitted the profile of Soundharya Yermani to Siva · Oracle DBA"
+                # (entity_id is the Application ID; the dashboard shows it as its own field.)
+                cons_name = str(meta.get("consultant_name") or "").strip()
+                company = str(meta.get("company") or "").strip()
+                role_name = str(meta.get("role") or "").strip()
+                d["verb"] = "submitted the profile of" if cons_name else "submitted a profile"
+                d["target"] = cons_name
+                d["extra"] = (f" to {company}" if company else "") + (f" · {role_name}" if role_name else "")
             elif a in ("REVIEW_APPROVED", "REVIEW_REJECTED"):
                 d["verb"] = "approved review" if a == "REVIEW_APPROVED" else "rejected review"
                 d["target"] = f"#{r.entity_id}" if r.entity_id else ""
