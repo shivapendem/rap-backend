@@ -606,3 +606,137 @@ async def get_admin_reports(
         status_counts=status_counts,
         top_vendors=top_vendors,
     )
+# ─────────────────────────────────────────────────────────────────────────────
+# Recruiter dashboard · "Needs attention" panel (design 2-A).
+# Three lists for the signed-in recruiter, all scoped to their own work:
+#   failed   — their applications whose email failed (status FAILED), newest first
+#   gmail    — their active consultants whose Gmail is not fully connected
+#              (same CONNECTED / PAUSED / RECONNECT / NOT_CONNECTED rules as
+#              User Management, phase_users_service._gmail_status_of)
+#   profiles — their active consultants below 100% profile completeness
+#              (same weights and labels as the profile page:
+#              phase3_pkg.helpers.profile_completeness_checks)
+# Read-only; batched queries (no per-consultant round trips).
+# ─────────────────────────────────────────────────────────────────────────────
+class AttentionFailed(BaseModel):
+    application_id: int
+    consultant_id: int
+    consultant_name: str
+    role: Optional[str] = None
+    vendor: Optional[str] = None
+    error: Optional[str] = None
+    failed_at: Optional[datetime.datetime] = None
+
+
+class AttentionGmail(BaseModel):
+    consultant_id: int
+    consultant_name: str
+    status: str  # PAUSED | RECONNECT | NOT_CONNECTED
+
+
+class AttentionProfile(BaseModel):
+    consultant_id: int
+    consultant_name: str
+    pct: int
+    missing: List[str] = []
+
+
+class NeedsAttentionResponse(BaseModel):
+    failed: List[AttentionFailed] = []
+    failed_total: int = 0
+    gmail: List[AttentionGmail] = []
+    profiles: List[AttentionProfile] = []
+
+
+@router.get("/needs-attention", response_model=NeedsAttentionResponse)
+async def get_needs_attention(
+    db: AsyncSession = Depends(get_db),
+    current_user = Depends(get_current_user),
+):
+    if current_user.role != "RECRUITER":
+        return NeedsAttentionResponse()
+
+    from models import RecruiterConsultant, ConsultantEmailToken, ConsultantExperience
+
+    # 1. Failed applications sent by this recruiter (QUEUED = already being retried).
+    failed_total = (await db.execute(
+        select(func.count()).select_from(Application).where(
+            Application.recruiter_id == current_user.id, Application.status == "FAILED"
+        )
+    )).scalar_one() or 0
+    failed: List[AttentionFailed] = []
+    if failed_total:
+        rows = (await db.execute(
+            select(Application.id, Application.consultant_id, Consultant.full_name,
+                   Requirement.role, Requirement.vendor, Application.vendor_email, Requirement.vendor_email,
+                   Application.error_message, Application.updated_at)
+            .join(Consultant, Consultant.id == Application.consultant_id)
+            .join(Requirement, Requirement.id == Application.requirement_id, isouter=True)
+            .where(Application.recruiter_id == current_user.id, Application.status == "FAILED")
+            .order_by(Application.updated_at.desc())
+            .limit(20)
+        )).all()
+        for app_id, cons_id, cname, role, vendor, vendor_email, req_vendor_email, err, ts in rows:
+            failed.append(AttentionFailed(
+                application_id=app_id, consultant_id=cons_id, consultant_name=cname or "Consultant",
+                role=role, vendor=vendor or vendor_email or req_vendor_email, error=(err or "")[:160] or None, failed_at=ts,
+            ))
+
+    # 2. This recruiter's active, enabled consultants.
+    consultants = (await db.execute(
+        select(Consultant)
+        .join(RecruiterConsultant, RecruiterConsultant.consultant_id == Consultant.id)
+        .where(
+            RecruiterConsultant.recruiter_id == current_user.id,
+            RecruiterConsultant.is_active == True,  # noqa: E712
+            Consultant.is_enabled == True,  # noqa: E712
+        )
+        .order_by(Consultant.full_name)
+    )).scalars().all()
+    ids = [c.id for c in consultants]
+
+    gmail: List[AttentionGmail] = []
+    profiles: List[AttentionProfile] = []
+    if ids:
+        # 2a. Gmail: best token row per consultant (any CONNECTED row wins).
+        from phase_users_service import _gmail_status_of
+        tok_rows = (await db.execute(
+            select(ConsultantEmailToken.consultant_id, ConsultantEmailToken.is_active,
+                   ConsultantEmailToken.send_permission_granted,
+                   ConsultantEmailToken.refresh_token_encrypted.isnot(None),
+                   ConsultantEmailToken.updated_at)
+            .where(ConsultantEmailToken.consultant_id.in_(ids))
+            .order_by(ConsultantEmailToken.updated_at.desc())
+        )).all()
+        status_by: dict = {}
+        for cid, is_active, send_ok, has_refresh, _ts in tok_rows:
+            st = _gmail_status_of(is_active, send_ok, has_refresh)
+            if status_by.get(cid) != "CONNECTED":
+                status_by[cid] = "CONNECTED" if st == "CONNECTED" else status_by.get(cid, st)
+        for c in consultants:
+            st = status_by.get(c.id, "NOT_CONNECTED")
+            if st != "CONNECTED":
+                gmail.append(AttentionGmail(consultant_id=c.id, consultant_name=c.full_name or "Consultant", status=st))
+
+        # 2b. Profile completeness (batched experience counts + resume_info).
+        from phase3 import profile_completeness_checks
+        exp_counts = dict((await db.execute(
+            select(ConsultantExperience.consultant_id, func.count())
+            .where(ConsultantExperience.consultant_id.in_(ids))
+            .group_by(ConsultantExperience.consultant_id)
+        )).all())
+        user_ids = [c.user_id for c in consultants if c.user_id]
+        resume_infos = dict((await db.execute(
+            select(User.id, User.resume_info).where(User.id.in_(user_ids))
+        )).all()) if user_ids else {}
+        for c in consultants:
+            checks = profile_completeness_checks(c, exp_counts.get(c.id, 0), resume_infos.get(c.user_id))
+            pct = sum(w for _, w, ok in checks if ok)
+            if pct < 100:
+                profiles.append(AttentionProfile(
+                    consultant_id=c.id, consultant_name=c.full_name or "Consultant", pct=pct,
+                    missing=[label for label, _, ok in checks if not ok],
+                ))
+        profiles.sort(key=lambda p: p.pct)
+
+    return NeedsAttentionResponse(failed=failed, failed_total=failed_total, gmail=gmail, profiles=profiles)
