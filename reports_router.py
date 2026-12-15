@@ -653,90 +653,112 @@ async def get_needs_attention(
     db: AsyncSession = Depends(get_db),
     current_user = Depends(get_current_user),
 ):
+    """Raw SQL on the real tables (like the rest of this router), and each of the
+    three lists is independent: if one fails it is logged with the real error
+    and the panel still shows the other two."""
     if current_user.role != "RECRUITER":
         return NeedsAttentionResponse()
-
-    from models import RecruiterConsultant, ConsultantEmailToken, ConsultantExperience
+    import logging
+    from sqlalchemy import bindparam
+    log = logging.getLogger("reports.needs_attention")
+    rid = current_user.id
+    out = NeedsAttentionResponse()
 
     # 1. Failed applications sent by this recruiter (QUEUED = already being retried).
-    failed_total = (await db.execute(
-        select(func.count()).select_from(Application).where(
-            Application.recruiter_id == current_user.id, Application.status == "FAILED"
-        )
-    )).scalar_one() or 0
-    failed: List[AttentionFailed] = []
-    if failed_total:
-        rows = (await db.execute(
-            select(Application.id, Application.consultant_id, Consultant.full_name,
-                   Requirement.role, Requirement.vendor, Application.vendor_email, Requirement.vendor_email,
-                   Application.error_message, Application.updated_at)
-            .join(Consultant, Consultant.id == Application.consultant_id)
-            .join(Requirement, Requirement.id == Application.requirement_id, isouter=True)
-            .where(Application.recruiter_id == current_user.id, Application.status == "FAILED")
-            .order_by(Application.updated_at.desc())
-            .limit(20)
-        )).all()
-        for app_id, cons_id, cname, role, vendor, vendor_email, req_vendor_email, err, ts in rows:
-            failed.append(AttentionFailed(
-                application_id=app_id, consultant_id=cons_id, consultant_name=cname or "Consultant",
-                role=role, vendor=vendor or vendor_email or req_vendor_email, error=(err or "")[:160] or None, failed_at=ts,
-            ))
+    try:
+        out.failed_total = (await db.execute(text(
+            "SELECT COUNT(*) FROM applications WHERE recruiter_id = :rid AND status = 'FAILED'"
+        ), {"rid": rid})).scalar_one() or 0
+        if out.failed_total:
+            rows = (await db.execute(text("""
+                SELECT a.id, a.consultant_id, c.full_name, r.role, r.vendor,
+                       a.vendor_email, r.vendor_email AS req_vendor_email,
+                       a.error_message, a.updated_at
+                FROM applications a
+                JOIN consultants c ON c.id = a.consultant_id
+                LEFT JOIN requirements r ON r.id = a.requirement_id
+                WHERE a.recruiter_id = :rid AND a.status = 'FAILED'
+                ORDER BY a.updated_at DESC NULLS LAST
+                LIMIT 20
+            """), {"rid": rid})).all()
+            out.failed = [
+                AttentionFailed(
+                    application_id=x.id, consultant_id=x.consultant_id,
+                    consultant_name=x.full_name or "Consultant", role=x.role,
+                    vendor=x.vendor or x.vendor_email or x.req_vendor_email,
+                    error=(x.error_message or "")[:160] or None, failed_at=x.updated_at,
+                )
+                for x in rows
+            ]
+    except Exception:
+        log.exception("needs-attention: failed emails query failed")
+        await db.rollback()
 
     # 2. This recruiter's active, enabled consultants.
-    consultants = (await db.execute(
-        select(Consultant)
-        .join(RecruiterConsultant, RecruiterConsultant.consultant_id == Consultant.id)
-        .where(
-            RecruiterConsultant.recruiter_id == current_user.id,
-            RecruiterConsultant.is_active == True,  # noqa: E712
-            Consultant.is_enabled == True,  # noqa: E712
-        )
-        .order_by(Consultant.full_name)
-    )).scalars().all()
-    ids = [c.id for c in consultants]
+    ids: List[int] = []
+    try:
+        ids = [r[0] for r in (await db.execute(text("""
+            SELECT c.id FROM consultants c
+            JOIN recruiter_consultants rc ON rc.consultant_id = c.id
+            WHERE rc.recruiter_id = :rid AND rc.is_active = true AND c.is_enabled = true
+            ORDER BY c.full_name
+        """), {"rid": rid})).all()]
+    except Exception:
+        log.exception("needs-attention: consultants query failed")
+        await db.rollback()
+    if not ids:
+        return out
+    consultants = (await db.execute(select(Consultant).where(Consultant.id.in_(ids)))).scalars().all()
+    consultants = sorted(consultants, key=lambda c: ids.index(c.id))
 
-    gmail: List[AttentionGmail] = []
-    profiles: List[AttentionProfile] = []
-    if ids:
-        # 2a. Gmail: best token row per consultant (any CONNECTED row wins).
+    # 2a. Gmail: same CONNECTED / PAUSED / RECONNECT / NOT_CONNECTED rules as
+    #     User Management; any connected row for the consultant wins.
+    try:
         from phase_users_service import _gmail_status_of
-        tok_rows = (await db.execute(
-            select(ConsultantEmailToken.consultant_id, ConsultantEmailToken.is_active,
-                   ConsultantEmailToken.send_permission_granted,
-                   ConsultantEmailToken.refresh_token_encrypted.isnot(None),
-                   ConsultantEmailToken.updated_at)
-            .where(ConsultantEmailToken.consultant_id.in_(ids))
-            .order_by(ConsultantEmailToken.updated_at.desc())
-        )).all()
+        tok_rows = (await db.execute(text("""
+            SELECT consultant_id, is_active, send_permission_granted,
+                   (refresh_token_encrypted IS NOT NULL) AS has_refresh
+            FROM consultant_email_tokens
+            WHERE consultant_id IN :ids
+            ORDER BY updated_at DESC
+        """).bindparams(bindparam("ids", expanding=True)), {"ids": ids})).all()
         status_by: dict = {}
-        for cid, is_active, send_ok, has_refresh, _ts in tok_rows:
-            st = _gmail_status_of(is_active, send_ok, has_refresh)
-            if status_by.get(cid) != "CONNECTED":
-                status_by[cid] = "CONNECTED" if st == "CONNECTED" else status_by.get(cid, st)
-        for c in consultants:
-            st = status_by.get(c.id, "NOT_CONNECTED")
-            if st != "CONNECTED":
-                gmail.append(AttentionGmail(consultant_id=c.id, consultant_name=c.full_name or "Consultant", status=st))
+        for t in tok_rows:
+            st = _gmail_status_of(t.is_active, t.send_permission_granted, t.has_refresh)
+            if status_by.get(t.consultant_id) != "CONNECTED":
+                status_by[t.consultant_id] = "CONNECTED" if st == "CONNECTED" else status_by.get(t.consultant_id, st)
+        out.gmail = [
+            AttentionGmail(consultant_id=c.id, consultant_name=c.full_name or "Consultant",
+                           status=status_by.get(c.id, "NOT_CONNECTED"))
+            for c in consultants if status_by.get(c.id, "NOT_CONNECTED") != "CONNECTED"
+        ]
+    except Exception:
+        log.exception("needs-attention: gmail status failed")
+        await db.rollback()
 
-        # 2b. Profile completeness (batched experience counts + resume_info).
+    # 2b. Profile completeness: same weights and labels as the profile page.
+    try:
         from phase3 import profile_completeness_checks
-        exp_counts = dict((await db.execute(
-            select(ConsultantExperience.consultant_id, func.count())
-            .where(ConsultantExperience.consultant_id.in_(ids))
-            .group_by(ConsultantExperience.consultant_id)
-        )).all())
-        user_ids = [c.user_id for c in consultants if c.user_id]
-        resume_infos = dict((await db.execute(
-            select(User.id, User.resume_info).where(User.id.in_(user_ids))
-        )).all()) if user_ids else {}
+        exp_counts = dict((await db.execute(text("""
+            SELECT consultant_id, COUNT(*) FROM consultant_experience
+            WHERE consultant_id IN :ids GROUP BY consultant_id
+        """).bindparams(bindparam("ids", expanding=True)), {"ids": ids})).all())
+        user_ids = [c.user_id for c in consultants if getattr(c, "user_id", None)]
+        resume_infos = dict((await db.execute(text(
+            "SELECT id, resume_info FROM users WHERE id IN :uids"
+        ).bindparams(bindparam("uids", expanding=True)), {"uids": user_ids})).all()) if user_ids else {}
+        profiles = []
         for c in consultants:
-            checks = profile_completeness_checks(c, exp_counts.get(c.id, 0), resume_infos.get(c.user_id))
+            checks = profile_completeness_checks(c, exp_counts.get(c.id, 0), resume_infos.get(getattr(c, "user_id", None)))
             pct = sum(w for _, w, ok in checks if ok)
             if pct < 100:
                 profiles.append(AttentionProfile(
                     consultant_id=c.id, consultant_name=c.full_name or "Consultant", pct=pct,
                     missing=[label for label, _, ok in checks if not ok],
                 ))
-        profiles.sort(key=lambda p: p.pct)
+        out.profiles = sorted(profiles, key=lambda p: p.pct)
+    except Exception:
+        log.exception("needs-attention: profile completeness failed")
+        await db.rollback()
 
-    return NeedsAttentionResponse(failed=failed, failed_total=failed_total, gmail=gmail, profiles=profiles)
+    return out
