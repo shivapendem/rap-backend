@@ -8,7 +8,7 @@ from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
-from email_template import extract_extension_digits
+from email_template import extract_extension_digits, extract_extension_base
 
 
 async def resolve_apply_consultant(
@@ -169,6 +169,7 @@ async def get_handling_recruiter(db: AsyncSession, consultant) -> dict | None:
         # extract_extension_digits in email_template.py — recruiter.extension
         # is stored as "<base number> EXT <ext>", not a bare extension.
         "employer_extension": extract_extension_digits(getattr(recruiter, "extension", None)),
+        "employer_telephone": extract_extension_base(getattr(recruiter, "extension", None)),
         "employer_linkedin_url": getattr(recruiter, "linkedin_url", None),
     }
 
@@ -188,6 +189,7 @@ def employer_details_from_user(user) -> dict:
         "employer_email": user.email or "",
         "employer_phone": getattr(user, "mobile_number", None),
         "employer_extension": extract_extension_digits(getattr(user, "extension", None)),
+        "employer_telephone": extract_extension_base(getattr(user, "extension", None)),
         "employer_linkedin_url": getattr(user, "linkedin_url", None),
     }
 

@@ -452,6 +452,7 @@ async def create_email_queue(
             employer_email=employer.get("employer_email"),
             employer_phone=employer.get("employer_phone"),
             employer_extension=employer.get("employer_extension"),
+            employer_telephone=employer.get("employer_telephone"),
             extra_employers=extra_employers,
         )
         signature_html = build_signature_html(
@@ -466,6 +467,7 @@ async def create_email_queue(
             employer_email=employer.get("employer_email"),
             employer_phone=employer.get("employer_phone"),
             employer_extension=employer.get("employer_extension"),
+            employer_telephone=employer.get("employer_telephone"),
             employer_linkedin_url=employer.get("employer_linkedin_url"),
             extra_employers=extra_employers,
         )
@@ -1198,6 +1200,7 @@ async def send_email_now(
             employer_email=employer.get("employer_email"),
             employer_phone=employer.get("employer_phone"),
             employer_extension=employer.get("employer_extension"),
+            employer_telephone=employer.get("employer_telephone"),
             extra_employers=extra_employers,
         )
         signature_html = build_signature_html(
@@ -1212,6 +1215,7 @@ async def send_email_now(
             employer_email=employer.get("employer_email"),
             employer_phone=employer.get("employer_phone"),
             employer_extension=employer.get("employer_extension"),
+            employer_telephone=employer.get("employer_telephone"),
             employer_linkedin_url=employer.get("employer_linkedin_url"),
             extra_employers=extra_employers,
         )
