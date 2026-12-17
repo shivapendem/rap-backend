@@ -39,6 +39,19 @@ def extract_extension_digits(raw: Optional[str]) -> Optional[str]:
     return ext or None
 
 
+def extract_extension_base(raw: Optional[str]) -> Optional[str]:
+    """The telephone-number half of a combined "<base number> EXT <ext>"
+    User.extension value (shown on the signature's "T:" line). A bare
+    extension ("107") has no telephone part, so None is returned."""
+    if not raw:
+        return None
+    idx = raw.find(EXTENSION_FIELD_SEPARATOR)
+    if idx == -1:
+        return None
+    base = raw[:idx].strip()
+    return base or None
+
+
 DEFAULT_TEMPLATE = """Hi {vendor_contact_name},
 
 I hope you are doing well.
@@ -87,17 +100,19 @@ COMPANY_BANNER_S3_KEY = os.getenv("COMPANY_BANNER_S3_KEY", "company-assets/banne
 #
 #   Employer Details:
 #   <Name>                      (teal, bold)
-#   <Title>                     (italic, grey)
-#   E: <email>                  (link)
-#   D: <phone>                  (link, US format)
+#   Email: <email>              (link)
+#   Mobile No: <phone>          (link, US format)
+#   Telephone No: <tel> Ext <ext> (only when the recruiter has an extension;
+#                                telephone = their saved number, else
+#                                COMPANY_LINE_NUMBER)
 #
 #   (one blank line)
 #
 #   Best regards,
 #   <Consultant name>           (teal, bold; no "Consultant" label under it)
-#   E: <email>
-#   D: <phone>
-#   <LinkedIn URL>
+#   Email: <email>
+#   Mobile No: <phone>
+#   LinkedIn: <LinkedIn URL>
 #
 # Removed on purpose: the "A:" address line, the "T:/EXT" rows and the
 # LinkedIn/website links in the Employer Details block, and the company
@@ -119,11 +134,49 @@ def format_us_phone(raw: Optional[str]) -> str:
     if _re_phone.search(r"[A-Za-z]", text):
         return text
     digits = _re_phone.sub(r"\D", "", text)
+    # BUG FIX (country code): a number saved with "+<code>" keeps the
+    # country it was entered with. Before, "+65 9123 4567" (10 digits
+    # starting with 6) or a short "+49 ..." number was re-read as US and
+    # sent as "+1 (659) 123-4567". Only "+1" numbers get the US format;
+    # other codes are grouped the same way the app shows them.
+    if text.startswith("+") and not (len(digits) == 11 and digits.startswith("1")):
+        return _format_intl_phone(digits) or text
     if len(digits) == 11 and digits.startswith("1"):
         digits = digits[1:]
     if len(digits) == 10 and digits[0] in "23456789":
         return f"+1 ({digits[:3]}) {digits[3:6]}-{digits[6:]}"
     return text
+
+
+# Same countries and grouping as the frontend (src/lib/phoneCountries.ts):
+# dial code -> (min national digits, max national digits, leading groups).
+_INTL_PHONE_FORMATS = {
+    "44": (9, 10, [4]),    # United Kingdom  +44 7911 123456
+    "91": (10, 10, [5]),   # India           +91 98765 43210
+    "49": (7, 12, [3]),    # Germany         +49 151 23456789
+    "61": (9, 9, [3, 3]),  # Australia       +61 412 345 678
+    "65": (8, 8, [4]),     # Singapore       +65 9123 4567
+}
+
+
+def _format_intl_phone(digits: str) -> Optional[str]:
+    """"+<code> <grouped number>" for a supported country code, "+<digits>"
+    for any other code, None when there are no digits."""
+    if not digits:
+        return None
+    for code, (lo, hi, groups) in _INTL_PHONE_FORMATS.items():
+        national = digits[len(code):]
+        if digits.startswith(code) and lo <= len(national) <= hi:
+            parts, i = [], 0
+            for g in groups:
+                if i >= len(national):
+                    break
+                parts.append(national[i:i + g])
+                i += g
+            if i < len(national):
+                parts.append(national[i:])
+            return f"+{code} {' '.join(parts)}"
+    return f"+{digits}"
 
 
 def _tel_href(raw: Optional[str]) -> Optional[str]:
@@ -144,16 +197,29 @@ def _tel_href(raw: Optional[str]) -> Optional[str]:
     return "tel:" + digits
 
 
+def _ext_line(extension: Optional[str], telephone: Optional[str] = None) -> str:
+    """Value of the "T:" (telephone) line: "<telephone> Ext <extension>".
+    The telephone is the recruiter's own saved number (base half of the
+    Extension field on Email Signature), else COMPANY_LINE_NUMBER."""
+    number = (telephone or "").strip() or COMPANY_LINE_NUMBER
+    if number:
+        return f"{format_us_phone(number)} Ext {extension}"
+    return f"Ext {extension}"
+
+
 def _employer_text_block(lines: list, name: str, title: Optional[str],
-                         email: Optional[str], phone: Optional[str]) -> None:
+                         email: Optional[str], phone: Optional[str],
+                         extension: Optional[str] = None,
+                         telephone: Optional[str] = None) -> None:
     lines.append("Employer Details:")
     lines.append(name)
-    if title:
-        lines.append(title)
     if email:
-        lines.append(f"E: {email}")
+        lines.append(f"Email: {email}")
     if phone:
-        lines.append(f"D: {format_us_phone(phone)}")
+        lines.append(f"Mobile No: {format_us_phone(phone)}")
+    if extension:
+        ext_val = _ext_line(extension, telephone)
+        lines.append(ext_val if ext_val.startswith("Ext ") else f"Telephone No: {ext_val}")
     lines.append("")
 
 
@@ -171,6 +237,7 @@ def build_signature_text(
     employer_phone: Optional[str] = None,
     employer_extension: Optional[str] = None,
     extra_employers: Optional[list] = None,
+    employer_telephone: Optional[str] = None,
 ) -> str:
     """Plain-text fallback signature -- used as the multipart/plain part of
     the sent email, and shown in the (plain-text) preview UI. Same order and
@@ -182,7 +249,7 @@ def build_signature_text(
     lines = []
 
     if employer_name:
-        _employer_text_block(lines, employer_name, employer_title, employer_email, employer_phone)
+        _employer_text_block(lines, employer_name, employer_title, employer_email, employer_phone, employer_extension, employer_telephone)
 
     # One more Employer Details block per additional recruiter in CC.
     for ex in (extra_employers or []):
@@ -191,22 +258,17 @@ def build_signature_text(
         _employer_text_block(
             lines, ex["employer_name"], ex.get("employer_title"),
             ex.get("employer_email"), ex.get("employer_phone"),
+            ex.get("employer_extension"), ex.get("employer_telephone"),
         )
 
     lines.append("Best regards,")
     lines.append(name)
-    if title:
-        lines.append(title)
     if email:
-        lines.append(f"E: {email}")
+        lines.append(f"Email: {email}")
     if direct_number:
-        lines.append(f"D: {format_us_phone(direct_number)}")
-    if extension:
-        if COMPANY_LINE_NUMBER:
-            lines.append(f"T: {COMPANY_LINE_NUMBER}")
-        lines.append(f"EXT {extension}")
+        lines.append(f"Mobile No: {format_us_phone(direct_number)}")
     if linkedin_url:
-        lines.append(linkedin_url)
+        lines.append(f"LinkedIn: {linkedin_url}")
     return "\n".join(lines).rstrip()
 
 
@@ -218,24 +280,28 @@ def _phone_row_html(esc, phone: Optional[str]) -> str:
     shown = format_us_phone(phone)
     href = _tel_href(shown)
     if href:
-        return f'<div><b>D:</b> <a href="{esc(href)}" style="{_SIG_LINK}">{esc(shown)}</a></div>'
-    return f'<div><b>D:</b> {esc(shown)}</div>'
+        return f'<div><b>Mobile No:</b> <a href="{esc(href)}" style="{_SIG_LINK}">{esc(shown)}</a></div>'
+    return f'<div><b>Mobile No:</b> {esc(shown)}</div>'
 
 
 def _employer_html_block(esc, name: str, title: Optional[str],
-                         email: Optional[str], phone: Optional[str]) -> str:
-    title_html = (
-        f'<div style="font-style:italic;color:#334155;font-size:11px;margin-top:2px;">{esc(title)}</div>'
-        if title else ""
-    )
+                         email: Optional[str], phone: Optional[str],
+                         extension: Optional[str] = None,
+                         telephone: Optional[str] = None) -> str:
+    title_html = ''  # role/designation line removed from the signature
     email_html = (
-        f'<div><b>E:</b> <a href="mailto:{esc(email)}" style="{_SIG_LINK}">{esc(email)}</a></div>'
+        f'<div><b>Email:</b> <a href="mailto:{esc(email)}" style="{_SIG_LINK}">{esc(email)}</a></div>'
         if email else ""
     )
     phone_html = _phone_row_html(esc, phone) if phone else ""
+    ext_val = _ext_line(extension, telephone) if extension else ""
+    ext_html = (
+        (f'<div>{esc(ext_val)}</div>' if ext_val.startswith("Ext ") else f'<div><b>Telephone No:</b> {esc(ext_val)}</div>')
+        if ext_val else ""
+    )
     rows_html = (
-        f'<div style="margin-top:6px;line-height:1.6;">{email_html}{phone_html}</div>'
-        if (email_html or phone_html) else ""
+        f'<div style="margin-top:6px;line-height:1.6;">{email_html}{phone_html}{ext_html}</div>'
+        if (email_html or phone_html or ext_html) else ""
     )
     # The closing spacer is the one blank line between this block and
     # whatever follows it (the next Employer Details block, or "Best regards,").
@@ -264,6 +330,7 @@ def build_signature_html(
     employer_extension: Optional[str] = None,
     employer_linkedin_url: Optional[str] = None,
     extra_employers: Optional[list] = None,
+    employer_telephone: Optional[str] = None,
 ) -> str:
     """Rich HTML signature in the stacked layout described above. Sent as the
     multipart/html part (see gmail_send_service.build_mime_message), so it
@@ -284,7 +351,7 @@ def build_signature_html(
 
     employer_block_html = ""
     if employer_name:
-        employer_block_html += _employer_html_block(esc, employer_name, employer_title, employer_email, employer_phone)
+        employer_block_html += _employer_html_block(esc, employer_name, employer_title, employer_email, employer_phone, employer_extension, employer_telephone)
 
     # Additional recruiters in CC: same stacked block, one per recruiter.
     for ex in (extra_employers or []):
@@ -293,23 +360,17 @@ def build_signature_html(
         employer_block_html += _employer_html_block(
             esc, ex["employer_name"], ex.get("employer_title"),
             ex.get("employer_email"), ex.get("employer_phone"),
+            ex.get("employer_extension"), ex.get("employer_telephone"),
         )
 
-    title_html = (
-        f'<div style="font-style:italic;color:#334155;font-size:11px;margin-top:2px;">{esc(title)}</div>'
-        if title else ""
-    )
+    title_html = ''  # role/designation line removed from the signature
     rows = []
     if email:
-        rows.append(f'<div><b>E:</b> <a href="mailto:{esc(email)}" style="{_SIG_LINK}">{esc(email)}</a></div>')
+        rows.append(f'<div><b>Email:</b> <a href="mailto:{esc(email)}" style="{_SIG_LINK}">{esc(email)}</a></div>')
     if direct_number:
         rows.append(_phone_row_html(esc, direct_number))
-    if extension:
-        if COMPANY_LINE_NUMBER:
-            rows.append(f'<div><b>T:</b> {esc(COMPANY_LINE_NUMBER)}</div>')
-        rows.append(f'<div>EXT {esc(extension)}</div>')
     if linkedin_url:
-        rows.append(f'<div style="margin-top:6px;"><a href="{esc(linkedin_url)}" style="{_SIG_LINK}font-weight:600;">{esc(linkedin_url)}</a></div>')
+        rows.append(f'<div style="margin-top:6px;"><b>LinkedIn:</b> <a href="{esc(linkedin_url)}" style="{_SIG_LINK}font-weight:600;">{esc(linkedin_url)}</a></div>')
     rows_html = f'<div style="margin-top:6px;line-height:1.6;">{"".join(rows)}</div>' if rows else ""
 
     # With an Employer Details block above, its closing spacer already is the
