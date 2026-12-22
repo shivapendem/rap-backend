@@ -159,10 +159,19 @@ class EmailIntakeDayDTO(BaseModel):
         populate_by_name = True
 
 
+class ErrorStageDTO(BaseModel):
+    stage: str
+    rate_pct: float    # errors in this stage / emails in the period * 100
+    share_pct: float   # share of all errors in the period
+
+
 class ErrorRateDTO(BaseModel):
     error_rate_pct: float
     trend: str
     prev_pct: float
+    # Dashboard line + stage bars (last 7 days). Optional so older clients ignore them.
+    daily: List[float] = []
+    stages: List[ErrorStageDTO] = []
 
 
 class AIUsageLogRowDTO(BaseModel):
@@ -339,4 +348,3 @@ class PaginatedApplicationsDTO(BaseModel):
 class AuditLogFacetsDTO(BaseModel):
     actions: List[str]
     entity_types: List[str]
-

@@ -139,6 +139,8 @@ class PaginatedApplicationHistory(BaseModel):
     page: int
     page_size: int
     total_pages: int
+    # Counts per status for the tracker's status dropdown (every filter except status).
+    status_counts: Optional[dict] = None
 
 
 class RecruiterApplicationRow(BaseModel):
@@ -314,4 +316,3 @@ class ConsultantFilteredRequirementsListResponse(BaseModel):
     """recruiter.types.ts PaginatedResponse<ConsultantRequirementDTO> — meta wrapper."""
     data: List[ConsultantFilteredRequirementResponse]
     meta: PaginationMetaDTO
-
