@@ -493,8 +493,8 @@ async def get_consultant_applications(
     # themselves or by a recruiter/admin on their behalf.
     filters = [Application.consultant_id == consultant.id]
     # One or more statuses (multi-select dropdown), see _status_in.
-    if status and status.strip():
-        filters.append(_status_in(Application.status, status))
+    # Added after the status counts below, which ignore the status filter.
+    status_clause = _status_in(Application.status, status) if status and status.strip() else None
     # Tracker filters: search by role / client, and "last N days".
     if search and search.strip():
         like = f"%{search.strip()}%"
@@ -512,6 +512,25 @@ async def get_consultant_applications(
         filters.append(Application.created_at >= _from)
     if _to:
         filters.append(Application.created_at <= _to)
+
+    # Status counts for the dropdown: every filter except status.
+    _by_status = {
+        (st or "").upper(): n
+        for st, n in (await db.execute(
+            select(Application.status, func.count(Application.id))
+            .join(Requirement, Requirement.id == Application.requirement_id)
+            .where(and_(*filters))
+            .group_by(Application.status)
+        )).all()
+    }
+    status_counts = {
+        "ALL": sum(_by_status.values()),
+        "SENT": _by_status.get("SENT", 0),
+        "PENDING": _by_status.get("PENDING", 0),
+        "FAILED": _by_status.get("FAILED", 0) + _by_status.get("QUEUED", 0),
+    }
+    if status_clause is not None:
+        filters.append(status_clause)
 
     total = (await db.execute(
         select(func.count(Application.id))
@@ -570,5 +589,5 @@ async def get_consultant_applications(
         data=rows, total=total, page=page,
         page_size=page_size,
         total_pages=math.ceil(total / page_size) if total else 1,
+        status_counts=status_counts,
     )
-

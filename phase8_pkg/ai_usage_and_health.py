@@ -385,10 +385,46 @@ async def error_rate(
     else:
         trend = "down"
         
+    # Daily error rate for the line on the dashboard card (oldest day first).
+    utc = zoneinfo.ZoneInfo("UTC")
+    daily: list[float] = []
+    for i in range(7, 0, -1):
+        d_start = (today - timedelta(days=i)).astimezone(utc)
+        d_end = (today - timedelta(days=i - 1)).astimezone(utc)
+        d_emails = (await db.execute(
+            text("SELECT COUNT(*) FROM gmail_emails WHERE COALESCE(fetched_at, date) >= :start AND COALESCE(fetched_at, date) < :end"),
+            {"start": d_start, "end": d_end},
+        )).scalar_one() or 0
+        d_errors = (await db.execute(
+            text("SELECT COUNT(*) FROM processing_errors WHERE occurred_at >= :start AND occurred_at < :end"),
+            {"start": d_start, "end": d_end},
+        )).scalar_one() or 0
+        daily.append(round(d_errors / d_emails * 100, 2) if d_emails > 0 else 0.0)
+
+    # Top 3 error stages in the current window.
+    stage_rows = (await db.execute(
+        text(
+            "SELECT error_stage, COUNT(*) AS n FROM processing_errors "
+            "WHERE occurred_at >= :start AND occurred_at < :end "
+            "GROUP BY error_stage ORDER BY n DESC LIMIT 3"
+        ),
+        {"start": seven_days_ago.astimezone(utc), "end": today.astimezone(utc)},
+    )).all()
+    stages = [
+        ErrorStageDTO(
+            stage=str(r[0] or "unknown"),
+            rate_pct=round((r[1] / current_emails * 100) if current_emails > 0 else 0.0, 2),
+            share_pct=round((r[1] / current_errors * 100) if current_errors > 0 else 0.0, 1),
+        )
+        for r in stage_rows
+    ]
+
     return ErrorRateDTO(
         error_rate_pct=error_rate_pct,
         trend=trend,
-        prev_pct=prev_pct
+        prev_pct=prev_pct,
+        daily=daily,
+        stages=stages,
     )
 
 
