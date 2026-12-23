@@ -1731,6 +1731,17 @@ async def get_requirements(
                 )
             )
             applied_ids = {row[0] for row in applied_result.all()}
+            # A send still waiting in the queue counts too: email_queue.py
+            # already refuses a second application for it.
+            from models import EmailQueue
+            queued_result = await db.execute(
+                select(EmailQueue.requirement_id).where(
+                    EmailQueue.consultant_id == consultant.id,
+                    EmailQueue.requirement_id.in_(req_ids),
+                    EmailQueue.status.in_(["QUEUED", "PROCESSING"]),
+                )
+            )
+            applied_ids |= {row[0] for row in queued_result.all()}
             for r in reqs:
                 r.already_applied = r.id in applied_ids
 
