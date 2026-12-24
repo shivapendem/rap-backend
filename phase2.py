@@ -27,6 +27,7 @@
 
 from __future__ import annotations
 
+import html
 import logging
 import math
 import re
@@ -394,7 +395,28 @@ def _tidy_display_text(text_value: Optional[str]) -> Optional[str]:
     return t.strip("\n")
 
 
+# Anything other than whitespace and characters that render as nothing
+# (zero-width spaces/joiners, BOM, soft hyphen, the filler characters mailers
+# use to pad preview text, ...).
+_VISIBLE_CHAR_RE = re.compile(
+    "[^\\s\x00-\x1f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180e"
+    "\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0]"
+)
+
+
+def _has_visible_text(value: Optional[str]) -> bool:
+    return bool(value) and bool(_VISIBLE_CHAR_RE.search(html.unescape(value)))
+
+
 def _build_display_body(body_text: Optional[str], body_html: Optional[str]) -> Optional[str]:
+    # BUG FIX ("Raw Email Viewer shows a blank email"): a text part holding
+    # only spaces/invisible characters, or HTML with no text in it, used to win
+    # over a perfectly good body_html. Same rule as the cron parser's
+    # _choose_body().
+    if body_text and body_html and not _has_visible_text(html_to_text(body_text)):
+        from_html = html_to_text(body_html)
+        if _has_visible_text(from_html):
+            return _tidy_display_text(from_html)
     # A real plain-text body needs no conversion. Same "does this actually
     # look like plain text or is it HTML sitting in the wrong column"
     # check clean_requirement_text() itself uses, so a body_text that's
