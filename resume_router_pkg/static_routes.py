@@ -110,6 +110,7 @@ async def generate_resume_from_template(
             },
         )
 
+    await db.commit()  # BE-5: no open transaction while Claude is called
     try:
         from claude_service import generate_template_values
         generated_data, rate_limits, usage_info = await asyncio.to_thread(
@@ -267,7 +268,7 @@ async def generate_resume_from_template(
             with tempfile.TemporaryDirectory(prefix="resume_template_") as tmpdir:
                 docx_path = Path(tmpdir) / "resume.docx"
 
-                _generate_docx(docx_data, docx_path, template=resume_template)
+                await asyncio.to_thread(_generate_docx, docx_data, docx_path, template=resume_template)
 
                 s3_key = f"resumes/{target_user_id}/{uuid.uuid4()}.docx"
                 await db.commit()
@@ -477,7 +478,7 @@ async def generate_resume(
     docx_path = resume_dir / "resume.docx"
 
     try:
-        _generate_docx(generated_data, docx_path, template=new_resume.template or "classic")
+        await asyncio.to_thread(_generate_docx, generated_data, docx_path, template=new_resume.template or "classic")
         docx_s3_key = f"users/{target_user_id}/resumes/{new_resume.id}/resume.docx"
         await db.commit()
         with open(docx_path, "rb") as f:
@@ -920,14 +921,18 @@ async def update_base_resume_text(
     # working unchanged.
     import io
     from docx import Document
-    try:
+    def _build_docx() -> bytes:
         doc = Document()
         for line in (request.text or "").split("\n"):
             doc.add_paragraph(line)
         buf = io.BytesIO()
         doc.save(buf)
-        docx_bytes = buf.getvalue()
+        return buf.getvalue()
+
+    try:
+        docx_bytes = await asyncio.to_thread(_build_docx)
         stored = consultant.base_resume_file_path
+        await db.commit()  # BE-5: saves the text and frees the database before the upload
         if stored and os.path.isfile(stored):
             # Locally stored file — how every current upload is stored (see
             # phase3.py's _save_resume_file). Some records predate the
@@ -1037,6 +1042,7 @@ async def get_base_resume_content(
 
     if not consultant.base_resume_content and (consultant.base_resume_text or "").strip():
         from claude_service import parse_resume_text_to_structured_data
+        await db.commit()  # BE-5: no open transaction while Claude is called
         try:
             # asyncio.to_thread runs the blocking Anthropic call on a
             # worker thread so it doesn't freeze the event loop (and

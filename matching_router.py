@@ -26,43 +26,103 @@ logger = logging.getLogger(__name__)
 # to match. No background task runs in the backend.
 
 
+# CR-6: rematch requests go into rematch_queue (consumed by the cron worker).
+# requirements.status is no longer used as a queue. consultant_id 0 means
+# "score every consultant". The same table definitions are in
+# rap_python_cron/reparse_service.py and db_structure.sql.
+REMATCH_WINDOW_DAYS = int(os.getenv("REMATCH_WINDOW_DAYS", "14"))
+
+_REMATCH_DDL = (
+    """
+    CREATE TABLE IF NOT EXISTS rematch_queue (
+        requirement_id bigint NOT NULL,
+        consultant_id  bigint NOT NULL DEFAULT 0,
+        requested_at   timestamptz NOT NULL DEFAULT clock_timestamp(),
+        run_id         bigint,
+        attempts       integer NOT NULL DEFAULT 0,
+        PRIMARY KEY (requirement_id, consultant_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_rematch_queue_run ON rematch_queue (run_id) WHERE run_id IS NOT NULL",
+    """
+    CREATE TABLE IF NOT EXISTS rematch_runs (
+        id          bigserial PRIMARY KEY,
+        total       integer NOT NULL DEFAULT 0,
+        new_matches integer NOT NULL DEFAULT 0,
+        cancelled   boolean NOT NULL DEFAULT false,
+        started_at  timestamptz NOT NULL DEFAULT now()
+    )
+    """,
+)
+
+
+async def ensure_rematch_queue(engine) -> None:
+    async with engine.begin() as conn:
+        await conn.execute(text("SELECT pg_advisory_xact_lock(726003, 0)"))
+        for statement in _REMATCH_DDL:
+            await conn.execute(text(statement))
+
+
+async def queue_rematch(db, where: str, params: dict, consultant_id: int = 0, run_id: Optional[int] = None) -> int:
+    """Queue the requirements matching `where` (a fixed SQL condition written
+    in this code base, never user input). Does not commit. Returns the count."""
+    result = await db.execute(
+        text(f"""
+            INSERT INTO rematch_queue (requirement_id, consultant_id, run_id)
+            SELECT id, CAST(:rq_consultant AS bigint), CAST(:rq_run AS bigint)
+            FROM requirements WHERE {where}
+            ON CONFLICT (requirement_id, consultant_id) DO UPDATE SET
+                requested_at = clock_timestamp(),
+                attempts = 0,
+                run_id = COALESCE(EXCLUDED.run_id, rematch_queue.run_id)
+        """),
+        {**params, "rq_consultant": consultant_id, "rq_run": run_id},
+    )
+    return result.rowcount
+
+
+def _run_payload(status: str, total: int, processed: int, new_matches: int, run_id: Optional[int] = None) -> dict:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    return {
+        "run_id": run_id,
+        "status": status,
+        "started_at": None,
+        "finished_at": None if status == "running" else now_iso,
+        "total_requirements": total,
+        "processed_requirements": processed,
+        "new_matches": new_matches,
+        "error": None,
+        "cancel_requested": False,
+    }
+
+
 @router.post("/run")
 async def trigger_matching_run(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """
-    Queues open requirements received in the last 24 hours for matching
-    by updating their status in the requirements table. Actual matching is
-    handled exclusively by the cron worker without touching gmail_emails.status_desc.
+    Queues open requirements received in the last 24 hours for matching.
+    Actual matching is handled exclusively by the cron worker.
     """
     if current_user.role not in ["ADMIN", "RECRUITER"]:
         raise HTTPException(status_code=403, detail="Not authorized")
 
-    result = await db.execute(
-        text("""
-            UPDATE requirements
-            SET status = 'REMATCH_REQUESTED'
-            WHERE status NOT IN ('CLOSED', 'REJECTED', 'REMATCH_REQUESTED', 'REMATCHING')
-              AND received_date >= NOW() - INTERVAL '24 hours'
-            RETURNING id
-        """)
+    await db.execute(text("DELETE FROM rematch_runs WHERE started_at < NOW() - INTERVAL '7 days'"))
+    run_id = (await db.execute(text("INSERT INTO rematch_runs DEFAULT VALUES RETURNING id"))).scalar()
+    total = await queue_rematch(
+        db,
+        "status NOT IN ('CLOSED', 'REJECTED') AND received_date >= NOW() - INTERVAL '24 hours'",
+        {},
+        run_id=run_id,
     )
-    queued_count = len(result.all())
+    await db.execute(text("UPDATE rematch_runs SET total = :total WHERE id = :run"), {"total": total, "run": run_id})
     await db.commit()
 
-    now_iso = datetime.now(timezone.utc).isoformat()
     return {
         "success": True,
         "started": True,
-        "status": "running" if queued_count > 0 else "completed",
-        "started_at": now_iso,
-        "finished_at": None if queued_count > 0 else now_iso,
-        "total_requirements": queued_count,
-        "processed_requirements": 0,
-        "new_matches": 0,
-        "error": None,
-        "cancel_requested": False,
+        **_run_payload("running" if total > 0 else "completed", total, 0, 0, run_id),
     }
 
 
@@ -70,17 +130,18 @@ async def trigger_matching_run(
 async def cancel_matching_run(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    run_id: Optional[int] = Query(None),
 ):
-    """Cancels pending 'REMATCH_REQUESTED' requirements by restoring their status to 'NEW'."""
+    """Drops the waiting requests of one run (profile-edit requests are kept)."""
     if current_user.role not in ["ADMIN", "RECRUITER"]:
         raise HTTPException(status_code=403, detail="Not authorized")
-    result = await db.execute(
-        text(
-            "UPDATE requirements SET status = 'NEW' "
-            "WHERE status = 'REMATCH_REQUESTED' RETURNING id"
-        )
-    )
-    cancelled_count = len(result.all())
+    if run_id is None:
+        result = await db.execute(text("DELETE FROM rematch_queue WHERE consultant_id = 0"))
+    else:
+        result = await db.execute(text("DELETE FROM rematch_queue WHERE run_id = :run"), {"run": run_id})
+        if result.rowcount:
+            await db.execute(text("UPDATE rematch_runs SET cancelled = TRUE WHERE id = :run"), {"run": run_id})
+    cancelled_count = result.rowcount
     await db.commit()
     return {"success": True, "cancelled": cancelled_count > 0}
 
@@ -89,28 +150,25 @@ async def cancel_matching_run(
 async def get_matching_run_status(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    run_id: Optional[int] = Query(None),
 ):
     if current_user.role not in ["ADMIN", "RECRUITER"]:
         raise HTTPException(status_code=403, detail="Not authorized")
 
-    pending_res = await db.execute(
-        text(
-            "SELECT COUNT(*) FROM requirements "
-            "WHERE status IN ('REMATCH_REQUESTED', 'REMATCHING')"
-        )
-    )
-    pending = pending_res.scalar() or 0
-    now_iso = datetime.now(timezone.utc).isoformat()
-    return {
-        "status": "running" if pending > 0 else "completed",
-        "started_at": None,
-        "finished_at": None if pending > 0 else now_iso,
-        "total_requirements": pending,
-        "processed_requirements": 0,
-        "new_matches": 0,
-        "error": None,
-        "cancel_requested": False,
-    }
+    if run_id is None:  # a page loaded before this change
+        pending = (await db.execute(text("SELECT COUNT(DISTINCT requirement_id) FROM rematch_queue"))).scalar() or 0
+        return _run_payload("running" if pending else "completed", pending, 0, 0)
+
+    run = (await db.execute(
+        text("SELECT total, new_matches, cancelled FROM rematch_runs WHERE id = :run"), {"run": run_id}
+    )).mappings().first()
+    if not run:
+        return _run_payload("idle", 0, 0, 0, run_id)
+    pending = (await db.execute(
+        text("SELECT COUNT(*) FROM rematch_queue WHERE run_id = :run"), {"run": run_id}
+    )).scalar() or 0
+    status = "cancelled" if run["cancelled"] else "running" if pending else "completed"
+    return _run_payload(status, run["total"], max(run["total"] - pending, 0), run["new_matches"], run_id)
 
 
 def _safe_float(val):

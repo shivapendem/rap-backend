@@ -369,6 +369,7 @@ async def apply_to_requirement(
         resume_filename = Path(consultant.base_resume_file_path).name
 
     if resume_source_path:
+        await db.commit()  # BE-5: free the database before the storage calls
         body_bytes = None
         if Path(resume_source_path).exists():
             with open(resume_source_path, "rb") as f:

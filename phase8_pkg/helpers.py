@@ -156,7 +156,7 @@ async def _safe_count(db: AsyncSession, name: str, sql: str):
 # The queue counts scan a few tables, so cache them briefly: several admins
 # with the dashboard open still cost one set of queries per interval.
 _QUEUE_CACHE: dict = {"at": 0.0, "value": None}
-_QUEUE_CACHE_TTL_SECONDS = 10
+_QUEUE_CACHE_TTL_SECONDS = 60
 
 
 async def _queue_depth(db: AsyncSession):
@@ -170,10 +170,10 @@ async def _queue_depth(db: AsyncSession):
         "reparse": await _safe_count(
             db, "reparse",
             "SELECT COUNT(*) FROM gmail_emails WHERE status_desc IN ('Reparse Requested', 'Reparsing')"),
-        # cron_reparse.py: REMATCH_REQUESTED / REMATCHING
+        # cron_reparse.py: rematch_queue
         "rematch": await _safe_count(
             db, "rematch",
-            "SELECT COUNT(*) FROM requirements WHERE status IN ('REMATCH_REQUESTED', 'REMATCHING')"),
+            "SELECT COUNT(DISTINCT requirement_id) FROM rematch_queue"),
         # cron_email_queue.py: outgoing application emails
         "email_send": await _safe_count(
             db, "email_send",
@@ -204,7 +204,18 @@ async def _queue_depth(db: AsyncSession):
     return total, breakdown
 
 
+_CONN_CACHE: dict = {"at": 0.0, "value": None}
+
+
 async def _db_connection_usage(db: AsyncSession):
+    """Cached for 60 seconds (BE-6)."""
+    now = _time.monotonic()
+    if _CONN_CACHE["value"] is None or now - _CONN_CACHE["at"] >= _QUEUE_CACHE_TTL_SECONDS:
+        _CONN_CACHE["at"], _CONN_CACHE["value"] = now, await _measure_db_connection_usage(db)
+    return _CONN_CACHE["value"]
+
+
+async def _measure_db_connection_usage(db: AsyncSession):
     """(used, max, pct) -- or (None, None, None) if it can't be measured."""
     try:
         row = (await db.execute(text(
@@ -227,4 +238,3 @@ async def _db_connection_usage(db: AsyncSession):
     except Exception as e:
         _health_log.info("system-health: engine pool usage unavailable: %s", e)
     return None, None, None
-

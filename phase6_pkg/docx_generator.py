@@ -796,7 +796,11 @@ def _generate_docx(resume_data: dict, output_path: Path, template: str = "classi
     # so this is belt-and-suspenders for any other caller.
 
     _apply_resume_font(doc)
-    doc.save(str(output_path))
+    # BE-5: DOCX files are now built in threads, so write to a private file and
+    # swap it in. A reader never sees a half-written document.
+    tmp_path = f"{output_path}.{uuid.uuid4().hex}.tmp"
+    doc.save(tmp_path)
+    os.replace(tmp_path, str(output_path))
 
 
 _DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"

@@ -117,7 +117,7 @@ async def finalize_resume(
     docx_path = resume_dir / "resume.docx"
 
     try:
-        _generate_docx(resume.data, docx_path, template=resume.template)
+        await asyncio.to_thread(_generate_docx, resume.data, docx_path, template=resume.template)
         docx_s3_key = f"users/{resume.user_id}/resumes/{resume.id}/resume.docx"
         await db.commit()
         with open(docx_path, "rb") as f:
@@ -462,7 +462,7 @@ async def update_resume(
         docx_path = resume_dir / "resume.docx"
 
         try:
-            _generate_docx(resume.data, docx_path, template=resume.template or "classic")
+            await asyncio.to_thread(_generate_docx, resume.data, docx_path, template=resume.template or "classic")
             docx_key = resume.s3_key or f"users/{resume.user_id}/resumes/{resume.id}/resume.docx"
             await db.commit()
             with open(docx_path, "rb") as f:
@@ -565,7 +565,7 @@ async def download_resume(
 
         upload_error: list = []
         try:
-            _generate_docx(resume.data, docx_path, template=resume.template or "classic")
+            await asyncio.to_thread(_generate_docx, resume.data, docx_path, template=resume.template or "classic")
             docx_key = f"users/{resume.user_id}/resumes/{resume.id}/resume.docx"
             await db.commit()
             with open(docx_path, "rb") as f:
@@ -731,7 +731,7 @@ async def download_resume_docx(
             docx_path = resume_dir / "resume.docx"
 
             try:
-                _generate_docx(resume.data, docx_path, template=resume.template or "classic")
+                await asyncio.to_thread(_generate_docx, resume.data, docx_path, template=resume.template or "classic")
                 with open(docx_path, "rb") as f:
                     docx_bytes = f.read()
                 # Only upload back to S3 if there's actually a key to put

@@ -1392,7 +1392,7 @@ async def _assert_attachment_ref_access(
     if norm.startswith(f"{EMAIL_ATTACHMENT_S3_PREFIX}u{current_user.id}_"):
         return
 
-    from models import Application, Consultant, GeneratedResume, RecruiterConsultant
+    from models import Application, Consultant, EmailQueue, GeneratedResume, RecruiterConsultant
     basename = os.path.basename(norm)
 
     # Determine consultant_ids accessible to this caller
@@ -1412,12 +1412,13 @@ async def _assert_attachment_ref_access(
         raise HTTPException(status_code=403, detail="Insufficient permissions to access attachments.")
 
     # 1. Check GeneratedResume ownership
-    if norm.startswith("resumes/"):
-        res_rows = (await db.execute(
-            select(GeneratedResume.consultant_id).where(GeneratedResume.file_path == norm)
-        )).scalars().all()
-        if any(cid in allowed_consultant_ids for cid in res_rows):
-            return
+    res_rows = (await db.execute(
+        select(GeneratedResume.consultant_id).where(
+            or_(GeneratedResume.docx_path == norm, GeneratedResume.pdf_path == norm)
+        )
+    )).scalars().all()
+    if any(cid in allowed_consultant_ids for cid in res_rows):
+        return
 
     # 2. Check Application ownership (attachments_sent / resume_attachment_path)
     if allowed_consultant_ids:
@@ -1441,7 +1442,6 @@ async def _assert_attachment_ref_access(
             raise HTTPException(status_code=403, detail="Not authorized to access this attachment.")
         eq_query = eq_query.where(EmailQueue.consultant_id.in_(list(allowed_consultant_ids)))
     else:
-        from sqlalchemy import or_
         clauses = [EmailQueue.sent_by_user_id == current_user.id]
         if allowed_consultant_ids:
             clauses.append(EmailQueue.consultant_id.in_(list(allowed_consultant_ids)))

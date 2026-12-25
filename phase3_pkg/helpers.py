@@ -142,26 +142,19 @@ def _trigger_consultant_rematch(consultant_id: int) -> None:
 
     async def _rematch_in_background(cid: int):
         from database import AsyncSessionLocal
-        from sqlalchemy import text
+        from matching_router import queue_rematch, REMATCH_WINDOW_DAYS
         try:
             while True:
                 _rematch_dirty.discard(cid)
                 async with AsyncSessionLocal() as bg_session:
-                    await bg_session.execute(
-                        text("""
-                            UPDATE requirement_consultant_matches
-                            SET score_breakdown = score_breakdown - '_version'
-                            WHERE consultant_id = :cid
-                              AND status NOT IN ('APPLIED', 'REJECTED')
-                        """),
-                        {"cid": cid},
-                    )
-                    await bg_session.execute(
-                        text("""
-                            UPDATE requirements
-                            SET status = 'REMATCH_REQUESTED'
-                            WHERE status NOT IN ('CLOSED', 'REJECTED', 'REMATCH_REQUESTED', 'REMATCHING')
-                        """)
+                    # Only this consultant, only recent open requirements.
+                    # The cron worker does the scoring.
+                    await queue_rematch(
+                        bg_session,
+                        "status NOT IN ('CLOSED', 'REJECTED') "
+                        "AND COALESCE(received_date, created_at) >= NOW() - make_interval(days => :days)",
+                        {"days": REMATCH_WINDOW_DAYS},
+                        consultant_id=cid,
                     )
                     await bg_session.commit()
                 if cid not in _rematch_dirty:

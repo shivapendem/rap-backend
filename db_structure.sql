@@ -1520,3 +1520,42 @@ SELECT u.id AS user_id,
            FROM email_queue
           WHERE ((email_queue.status = 'SENT'::text) AND (email_queue.sent_by_user_id IS NOT NULL))
           GROUP BY email_queue.sent_by_user_id) eq_counts ON ((u.id = eq_counts.sent_by_user_id)));
+
+-- Parse-attempt tracking for gmail_emails (also created by the parser on first run)
+CREATE TABLE IF NOT EXISTS public.email_parse_jobs (
+    email_id         integer PRIMARY KEY
+                     REFERENCES public.gmail_emails(id) ON DELETE CASCADE,
+    state            text NOT NULL
+                     CHECK (state IN ('processing', 'retry', 'done', 'dead')),
+    parse_attempts   integer NOT NULL DEFAULT 0,
+    parse_started_at timestamptz,
+    next_retry_at    timestamptz,
+    finished_at      timestamptz,
+    last_error       text,
+    alerted_at       timestamptz,
+    updated_at       timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS ix_email_parse_jobs_processing
+    ON public.email_parse_jobs (email_id) WHERE state = 'processing';
+
+CREATE INDEX IF NOT EXISTS ix_email_parse_jobs_unalerted
+    ON public.email_parse_jobs (email_id) WHERE state = 'dead' AND alerted_at IS NULL;
+
+-- CR-6: rematch queue (consultant_id 0 = every consultant)
+CREATE TABLE IF NOT EXISTS rematch_queue (
+    requirement_id bigint NOT NULL,
+    consultant_id  bigint NOT NULL DEFAULT 0,
+    requested_at   timestamptz NOT NULL DEFAULT clock_timestamp(),
+    run_id         bigint,
+    attempts       integer NOT NULL DEFAULT 0,
+    PRIMARY KEY (requirement_id, consultant_id)
+);
+CREATE INDEX IF NOT EXISTS ix_rematch_queue_run ON rematch_queue (run_id) WHERE run_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS rematch_runs (
+    id          bigserial PRIMARY KEY,
+    total       integer NOT NULL DEFAULT 0,
+    new_matches integer NOT NULL DEFAULT 0,
+    cancelled   boolean NOT NULL DEFAULT false,
+    started_at  timestamptz NOT NULL DEFAULT now()
+);

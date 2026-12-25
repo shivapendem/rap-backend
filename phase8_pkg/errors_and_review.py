@@ -326,7 +326,7 @@ async def _requeue_email_for(db: AsyncSession, err) -> bool:
     """Re-queues a failed item for its pipeline stage when supported:
     - Email: resets FAILED EmailQueue item back to QUEUED.
     - Parsing: marks raw gmail_emails row 'Reparse Requested'.
-    - Matching: marks Requirement row 'REMATCH_REQUESTED' (unless CLOSED/REJECTED).
+    - Matching: adds the requirement to rematch_queue (unless CLOSED/REJECTED).
     Returns True only when a downstream item was actually re-queued.
     """
     category = _category_for_stage(err.error_stage)
@@ -364,14 +364,11 @@ async def _requeue_email_for(db: AsyncSession, err) -> bool:
             req_id = int(ident)
         if not req_id:
             return False
-        res = await db.execute(
-            text(
-                "UPDATE requirements SET status = 'REMATCH_REQUESTED' "
-                "WHERE id = :rid AND status NOT IN ('CLOSED', 'REJECTED')"
-            ),
-            {"rid": int(req_id)},
+        from matching_router import queue_rematch
+        queued = await queue_rematch(
+            db, "id = :rid AND status NOT IN ('CLOSED', 'REJECTED')", {"rid": int(req_id)}
         )
-        return bool(res.rowcount)
+        return bool(queued)
 
     return False
 
@@ -623,4 +620,3 @@ async def reject_review(
         actor_role=current_user.get("role", ""), entity_type="ManualReviewQueue", entity_id=str(review_id))
     await db.commit()
     return {"success": True, "message": "Review rejected."}
-

@@ -292,7 +292,7 @@ async def email_intake_chart(
                 COUNT(*) FILTER (WHERE t.status_desc = 'Parsed' OR (t.is_open AND t.is_done)) AS parsed,
                 COUNT(*) FILTER (WHERE t.status_desc = 'Parsed - NR') AS parsed_nr,
                 COUNT(*) FILTER (WHERE t.status_desc = 'Parsed - Dup') AS parsed_dup,
-                COUNT(*) FILTER (WHERE t.status_desc = 'Failed') AS failed,
+                COUNT(*) FILTER (WHERE t.status_desc IN ('Failed', 'Failed - Needs Review')) AS failed,
                 COUNT(*) FILTER (WHERE t.is_open AND NOT t.is_done) AS pending
             FROM (
                 SELECT

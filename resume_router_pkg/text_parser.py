@@ -917,7 +917,7 @@ async def _regenerate_base_resume_docx_file(db: AsyncSession, consultant: Consul
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
             docx_path = Path(tmp_dir) / "base_resume.docx"
-            _generate_docx(content, docx_path)
+            await asyncio.to_thread(_generate_docx, content, docx_path)
             docx_bytes = docx_path.read_bytes()
 
         stored = consultant.base_resume_file_path

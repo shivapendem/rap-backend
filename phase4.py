@@ -194,9 +194,8 @@ async def rematch_requirement(
     current_user: User = Depends(get_current_user),
 ):
     """
-    Matching runs only in rap_python_cron. This endpoint marks the
-    requirement row with status = 'REMATCH_REQUESTED' so the cron worker
-    picks it up and re-matches it without touching gmail_emails.status_desc.
+    Matching runs only in rap_python_cron. This endpoint adds the
+    requirement to rematch_queue; its status is not changed.
     """
     _require_role(current_user, "ADMIN")
 
@@ -205,7 +204,8 @@ async def rematch_requirement(
     if not requirement:
         raise HTTPException(status_code=404, detail="Requirement not found")
 
-    requirement.status = "REMATCH_REQUESTED"
+    from matching_router import queue_rematch
+    await queue_rematch(db, "id = :rid", {"rid": requirement_id})
     await db.commit()
     logger.info("Rematch queued for requirement_id=%s by user=%s", requirement_id, current_user.email)
 
@@ -226,21 +226,13 @@ async def match_all_requirements(
     current_user: User = Depends(get_current_user),
 ):
     """
-    Matching runs only in rap_python_cron. This endpoint marks open
-    requirements with status = 'REMATCH_REQUESTED' so the cron worker
-    picks them up and re-matches them without touching gmail_emails.status_desc.
+    Matching runs only in rap_python_cron. This endpoint adds open
+    requirements to rematch_queue; their statuses are not changed.
     """
     _require_role(current_user, "ADMIN")
 
-    result = await db.execute(
-        text("""
-            UPDATE requirements
-            SET status = 'REMATCH_REQUESTED'
-            WHERE status NOT IN ('CLOSED', 'REJECTED', 'REMATCH_REQUESTED', 'REMATCHING')
-            RETURNING id
-        """)
-    )
-    queued_count = len(result.all())
+    from matching_router import queue_rematch
+    queued_count = await queue_rematch(db, "status NOT IN ('CLOSED', 'REJECTED')", {})
     await db.commit()
 
     logger.info("Match-all queued (%d requirements) by user=%s", queued_count, current_user.email)
@@ -269,8 +261,7 @@ async def get_match_all_status(
     _require_role(current_user, "ADMIN")
     pending_res = await db.execute(
         text(
-            "SELECT COUNT(*) FROM requirements "
-            "WHERE status IN ('REMATCH_REQUESTED', 'REMATCHING')"
+            "SELECT COUNT(DISTINCT requirement_id) FROM rematch_queue"
         )
     )
     pending = pending_res.scalar() or 0

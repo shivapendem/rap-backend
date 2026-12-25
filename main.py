@@ -283,6 +283,10 @@ async def lifespan(app: FastAPI):
     from notification_helper import ensure_notification_schema
     await ensure_notification_schema(engine)
 
+    # Queue for consultant/requirement rematches (see matching_router.py).
+    from matching_router import ensure_rematch_queue
+    await ensure_rematch_queue(engine)
+
     async with AsyncSessionLocal() as session:
         # BUG FIX ("authorize a candidate, restart the backend, they're back
         # to Unauthorized"): this used to also run an unconditional UPDATE
@@ -1506,14 +1510,26 @@ async def get_requirements(
         # New matches first, then the caller's chosen order.
         order_cols.insert(0, case((Requirement.id.in_(new_match_subq), 0), else_=1))
 
+    # BE-4: rank and page on ids only, then load just this page's rows,
+    # without the job description (the list response does not include it).
     paged_query = (
-        base_select.add_columns(func.count().over().label("_total"))
+        base_select.with_only_columns(Requirement.id, func.count().over().label("_total"))
         .order_by(*order_cols)
         .offset((page - 1) * page_size)
         .limit(page_size)
     )
     raw_rows = (await db.execute(paged_query)).all()
-    reqs = [r[0] for r in raw_rows]
+    reqs = []
+    if raw_rows:
+        from sqlalchemy.orm import defer
+        page_ids = [row[0] for row in raw_rows]
+        by_id = {
+            r.id: r
+            for r in (await db.execute(
+                select(Requirement).options(defer(Requirement.job_description)).where(Requirement.id.in_(page_ids))
+            )).scalars().all()
+        }
+        reqs = [by_id[i] for i in page_ids if i in by_id]
     if raw_rows:
         total = int(raw_rows[0][1])
     elif page == 1:
@@ -1989,7 +2005,6 @@ async def upload_company_banner(
     from email_template import COMPANY_BANNER_S3_KEY
     from s3_service import upload_file_to_s3
 
-    await db.commit()
     success = await asyncio.to_thread(
         upload_file_to_s3, file.file, COMPANY_BANNER_S3_KEY, content_type=detected_content_type
     )
@@ -2043,7 +2058,6 @@ async def upload_signature_image(
     ext = _IMAGE_EXT_BY_CONTENT_TYPE.get(detected_content_type, ".png")
     s3_key = f"{SIGNATURE_IMAGE_S3_PREFIX}{current_user.id}/{_uuid.uuid4()}{ext}"
 
-    await db.commit()
     success = await asyncio.to_thread(
         upload_file_to_s3, file.file, s3_key, content_type=detected_content_type
     )

@@ -30,6 +30,7 @@ from __future__ import annotations
 import html
 import logging
 import math
+import time
 import re
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -594,6 +595,7 @@ async def reparse_email(
         await db.rollback()
         raise HTTPException(status_code=404, detail="Email not found")
     await db.commit()
+    _GMAIL_COUNT_CACHE.clear()
 
     logger.info("Reparse queued for gmail_emails.id=%s by user=%s", email_id, current_user.email)
     return {
@@ -786,6 +788,25 @@ def _apply_gmail_search(where_clauses: list, params: dict, search: Optional[str]
 
 # PERF: the status dropdown used to send one list request per status (6
 # COUNT queries + 6 ordered row queries). One query now counts them all.
+# BE-6: the Gmail counts scan the whole table and are asked for on every poll.
+_GMAIL_COUNT_CACHE: dict = {}
+_GMAIL_COUNT_TTL_SECONDS = 60
+
+
+async def _cached_gmail_count(kind: str, where_sql: str, params: dict, compute):
+    """Cached per filter and per caller scope (both are in where_sql/params)."""
+    key = (kind, where_sql, tuple(sorted((k, str(v)) for k, v in params.items() if k not in ("limit", "offset"))))
+    now = time.monotonic()
+    hit = _GMAIL_COUNT_CACHE.get(key)
+    if hit and now - hit[0] < _GMAIL_COUNT_TTL_SECONDS:
+        return hit[1]
+    value = await compute()
+    if len(_GMAIL_COUNT_CACHE) >= 200:
+        _GMAIL_COUNT_CACHE.clear()
+    _GMAIL_COUNT_CACHE[key] = (now, value)
+    return value
+
+
 @router.get("/api/admin/gmail-emails/status-counts", summary="Gmail emails count per status")
 async def get_gmail_email_status_counts(
     search: Optional[str] = None,
@@ -806,49 +827,53 @@ async def get_gmail_email_status_counts(
         params["recruiter_email"] = user_email
 
     where_sql = "WHERE " + " AND ".join(where_clauses) if where_clauses else ""
-    if not where_sql:
-        # Fast path using the ix_gmail_emails_status_desc B-tree index
-        rows = (await db.execute(text("""
-            SELECT status_desc, COUNT(*) AS cnt
-            FROM gmail_emails
-            GROUP BY status_desc
-        """))).mappings().all()
-        counts = {r["status_desc"]: int(r["cnt"]) for r in rows}
-        total = sum(counts.values())
+
+    async def _compute():
+        if not where_sql:
+            # Fast path using the ix_gmail_emails_status_desc B-tree index
+            rows = (await db.execute(text("""
+                SELECT status_desc, COUNT(*) AS cnt
+                FROM gmail_emails
+                GROUP BY status_desc
+            """))).mappings().all()
+            counts = {r["status_desc"]: int(r["cnt"]) for r in rows}
+            total = sum(counts.values())
+            return {
+                "": total,
+                "Parsed": counts.get("Parsed", 0),
+                "Parsed - Dup": counts.get("Parsed - Dup", 0),
+                "Parsed - NR": counts.get("Parsed - NR", 0),
+                "Pending": counts.get("Pending", 0),
+                "Failed": counts.get("Failed", 0) + counts.get("Failed - Needs Review", 0),
+            }
+
+        row = (await db.execute(text(f"""
+            SELECT
+                COUNT(*) AS all_count,
+                COUNT(*) FILTER (WHERE t.status_desc = 'Parsed' OR (t.is_open AND t.is_done)) AS parsed,
+                COUNT(*) FILTER (WHERE t.status_desc = 'Parsed - Dup') AS parsed_dup,
+                COUNT(*) FILTER (WHERE t.status_desc = 'Parsed - NR') AS parsed_nr,
+                COUNT(*) FILTER (WHERE t.is_open AND NOT t.is_done) AS pending,
+                COUNT(*) FILTER (WHERE t.status_desc IN ('Failed', 'Failed - Needs Review')) AS failed
+            FROM (
+                SELECT ge.status_desc,
+                       (ge.status_desc IS NULL OR ge.status_desc = 'Pending') AS is_open,
+                       (COALESCE(ge.processed, false) = true
+                        OR EXISTS (SELECT 1 FROM requirements r WHERE r.raw_email_id = ge.id)) AS is_done
+                FROM gmail_emails ge
+                {where_sql}
+            ) t
+        """), params)).mappings().one()
         return {
-            "": total,
-            "Parsed": counts.get("Parsed", 0),
-            "Parsed - Dup": counts.get("Parsed - Dup", 0),
-            "Parsed - NR": counts.get("Parsed - NR", 0),
-            "Pending": counts.get("Pending", 0),
-            "Failed": counts.get("Failed", 0),
+            "": int(row["all_count"]),
+            "Parsed": int(row["parsed"]),
+            "Parsed - Dup": int(row["parsed_dup"]),
+            "Parsed - NR": int(row["parsed_nr"]),
+            "Pending": int(row["pending"]),
+            "Failed": int(row["failed"]),
         }
 
-    row = (await db.execute(text(f"""
-        SELECT
-            COUNT(*) AS all_count,
-            COUNT(*) FILTER (WHERE t.status_desc = 'Parsed' OR (t.is_open AND t.is_done)) AS parsed,
-            COUNT(*) FILTER (WHERE t.status_desc = 'Parsed - Dup') AS parsed_dup,
-            COUNT(*) FILTER (WHERE t.status_desc = 'Parsed - NR') AS parsed_nr,
-            COUNT(*) FILTER (WHERE t.is_open AND NOT t.is_done) AS pending,
-            COUNT(*) FILTER (WHERE t.status_desc = 'Failed') AS failed
-        FROM (
-            SELECT ge.status_desc,
-                   (ge.status_desc IS NULL OR ge.status_desc = 'Pending') AS is_open,
-                   (COALESCE(ge.processed, false) = true
-                    OR EXISTS (SELECT 1 FROM requirements r WHERE r.raw_email_id = ge.id)) AS is_done
-            FROM gmail_emails ge
-            {where_sql}
-        ) t
-    """), params)).mappings().one()
-    return {
-        "": int(row["all_count"]),
-        "Parsed": int(row["parsed"]),
-        "Parsed - Dup": int(row["parsed_dup"]),
-        "Parsed - NR": int(row["parsed_nr"]),
-        "Pending": int(row["pending"]),
-        "Failed": int(row["failed"]),
-    }
+    return await _cached_gmail_count("status", where_sql, params, _compute)
 
 
 @router.get(
@@ -918,6 +943,9 @@ async def get_gmail_emails(
                 status_parts.append(f"(ge.status_desc = 'Parsed' OR ({_open} AND {_done}))")
             elif st == "Pending":
                 status_parts.append(f"({_open} AND NOT {_done})")
+            elif st == "Failed":
+                # Includes emails the parser gave up on.
+                status_parts.append("ge.status_desc IN ('Failed', 'Failed - Needs Review')")
             else:
                 status_parts.append(f"ge.status_desc = :status_desc_{i}")
                 params[f"status_desc_{i}"] = st
@@ -949,11 +977,14 @@ async def get_gmail_emails(
     where_sql = "WHERE " + " AND ".join(where_clauses) if where_clauses else ""
 
     # Count total
-    count_result = await db.execute(
-        text(f"SELECT COUNT(*) FROM gmail_emails ge {where_sql}"),
-        params
-    )
-    total = count_result.scalar_one()
+    async def _count():
+        return (await db.execute(
+            text(f"SELECT COUNT(*) FROM gmail_emails ge {where_sql}"),
+            params
+        )).scalar_one()
+
+    # Only the number-only poll is cached; a list page counts afresh.
+    total = await (_cached_gmail_count("total", where_sql, params, _count) if count_only else _count())
 
     # PERF: callers that only need the number (dashboard / "Ingested Today")
     # skip the ordered row query entirely.
@@ -1101,6 +1132,7 @@ async def update_gmail_account_mode(
         raise HTTPException(status_code=404, detail="Gmail account not found")
 
     await db.commit()
+    _GMAIL_COUNT_CACHE.clear()
     logger.info("Admin %s updated gmail_account id=%s mode to '%s'", current_user.email, account_id, target_mode)
     return {"success": True, "account": dict(row)}
 
