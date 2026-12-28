@@ -51,6 +51,7 @@ from account_mode import (
     public_or_own_clause,
     public_or_own_sql,
 )
+from permission_service import can_view_mailbox_item
 
 logger = logging.getLogger(__name__)
 
@@ -432,6 +433,21 @@ def _build_display_body(body_text: Optional[str], body_html: Optional[str]) -> O
     return None
 
 
+async def _assert_gmail_email_visible(db: AsyncSession, current_user: User, email_id: int) -> None:
+    """SE-3: a recruiter may open or reparse by id only what the Gmail list
+    shows them (public + their own private mail). Same SQL rule as the list."""
+    if current_user.role != "RECRUITER":
+        return
+    params: dict = {"id": email_id}
+    rule = public_or_own_sql("ge", await load_account_modes(db), params)
+    params["recruiter_email"] = (current_user.email or "").lower().strip()
+    hidden = (await db.execute(
+        text(f"SELECT 1 FROM gmail_emails ge WHERE ge.id = :id AND ({rule}) IS NOT TRUE"), params
+    )).first()
+    if hidden:
+        raise HTTPException(status_code=403, detail="Not authorized to open this private email")
+
+
 @router.get(
     "/api/admin/raw-emails/{email_id}",
     summary="Get raw email — checks gmail_emails first, falls back to emails table",
@@ -502,13 +518,21 @@ async def get_raw_email(
         consultant = cons_result.scalars().first()
         if not consultant:
             raise HTTPException(status_code=403, detail="No consultant profile found.")
-        owns_req = await db.execute(
-            select(Requirement.id)
+        owned_reqs = (await db.execute(
+            select(Requirement)
             .join(RequirementConsultantMatch, RequirementConsultantMatch.requirement_id == Requirement.id)
             .where(Requirement.raw_email_id == email_id_int, RequirementConsultantMatch.consultant_id == consultant.id)
-        )
-        if not owns_req.scalars().first():
+        )).scalars().all()
+        if not owned_reqs:
             raise HTTPException(status_code=403, detail="This email isn't linked to a requirement matched to you.")
+        # SE-3: and not when that requirement is private to another recruiter.
+        for req in owned_reqs:
+            if await can_view_mailbox_item(db, current_user, req.mode, req.account_email):
+                break
+        else:
+            raise HTTPException(status_code=403, detail="Not authorized to open this private email")
+
+    await _assert_gmail_email_visible(db, current_user, email_id_int)
 
     result = await db.execute(
         text("""
@@ -537,6 +561,10 @@ async def get_raw_email(
     email = email_result.scalars().first()
     if not email:
         raise HTTPException(status_code=404, detail="Email not found")
+    if current_user.role == "RECRUITER" and not await can_view_mailbox_item(
+        db, current_user, None, email.recruiter_email
+    ):
+        raise HTTPException(status_code=403, detail="Not authorized to open this private email")
 
     return {
         "source": "emails",
@@ -583,6 +611,7 @@ async def reparse_email(
     re-matches its requirement(s).
     """
     _require_role(current_user, "ADMIN", "RECRUITER")
+    await _assert_gmail_email_visible(db, current_user, email_id)
 
     result = await db.execute(
         text(

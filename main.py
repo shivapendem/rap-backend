@@ -1860,6 +1860,14 @@ async def update_me(
     if body.email is not None:
         new_email = str(body.email).lower().strip()
         if new_email != (current_user.email or "").lower().strip():
+            # SE-4: private requirements and mail follow the login email, so
+            # only an admin may change one. An unchanged email is fine: the
+            # Email Signature page sends it with every save.
+            if current_user.role != "ADMIN":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Only an admin can change your login email. Please ask your admin.",
+                )
             existing = (await db.execute(
                 select(User.id).where(
                     func.lower(User.email) == new_email,

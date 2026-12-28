@@ -90,6 +90,14 @@ async def get_consultant_requirements(
         # displayed as "MATCHED" anyway. Excluding NOT_ELIGIBLE here.
         RequirementConsultantMatch.status.in_(["MATCHING", "APPLIED", "REJECTED"]),
     ]
+    # SE-9: list only what this consultant may open and apply to. Private
+    # requirements of recruiters they are not assigned to are left out.
+    from account_mode import load_account_modes, public_or_own_clause
+    from permission_service import own_private_mailboxes
+    filters.append(public_or_own_clause(
+        Requirement.mode, Requirement.account_email, await load_account_modes(db),
+        sorted(await own_private_mailboxes(db, current_user)),
+    ))
     if roleKeyword:
         filters.append(Requirement.role.ilike(f"%{roleKeyword}%"))
     if search:
@@ -275,6 +283,8 @@ async def apply_to_requirement(
     _require_role(current_user, "CONSULTANT")
 
     req = await _validate_requirement_id_exists(db, requirement_id)
+    from permission_service import assert_requirement_visible
+    await assert_requirement_visible(db, current_user, req)  # SE-9
     consultant = await _get_consultant_for_user(db, current_user)
 
     match = (await db.execute(

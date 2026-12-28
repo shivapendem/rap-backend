@@ -92,6 +92,65 @@ async def resolve_apply_consultant(
     raise HTTPException(status_code=403, detail="Insufficient permissions to apply.")
 
 
+async def own_private_mailboxes(db: AsyncSession, current_user) -> set:
+    """Private mailboxes a non-admin may see: their own email and, for a
+    consultant, those of the recruiters they are assigned to."""
+    emails = {(current_user.email or "").lower().strip()}
+    if current_user.role == "CONSULTANT":
+        from models import Consultant, RecruiterConsultant, User
+        consultant = (await db.execute(
+            select(Consultant).where(Consultant.user_id == current_user.id)
+        )).scalars().first()
+        if consultant:
+            recruiter_ids = set((await db.execute(
+                select(RecruiterConsultant.recruiter_id).where(
+                    RecruiterConsultant.consultant_id == consultant.id,
+                    RecruiterConsultant.is_active == True,
+                )
+            )).scalars().all())
+            if consultant.sales_recruiter_user_id:
+                recruiter_ids.add(consultant.sales_recruiter_user_id)
+            rows = (await db.execute(select(User.email).where(User.id.in_(recruiter_ids)))).scalars().all()
+            emails |= {(e or "").lower().strip() for e in rows}
+    emails.discard("")
+    return emails
+
+
+async def can_view_mailbox_item(db: AsyncSession, current_user, mode, account_email) -> bool:
+    """SE-3 / SE-9: the public / private rule for one requirement or email.
+
+    Public -> everyone. Private -> admins, the owner of the mailbox it came
+    from, and consultants assigned to that owner.
+    """
+    from account_mode import load_account_modes, effective_mode
+
+    if current_user.role == "ADMIN":
+        return True
+    owner = (account_email or "").lower().strip()
+    if effective_mode(mode, owner, await load_account_modes(db)) != "private":
+        return True
+    return owner in await own_private_mailboxes(db, current_user)
+
+
+async def assert_requirement_visible(db: AsyncSession, current_user, requirement) -> None:
+    """403 when this requirement is private and not the caller's to use."""
+    if not await can_view_mailbox_item(db, current_user, requirement.mode, requirement.account_email):
+        raise HTTPException(status_code=403, detail="Not authorized to use this private requirement.")
+
+
+async def assert_requirement_id_visible(db: AsyncSession, current_user, requirement_id) -> None:
+    """Same check by id. No requirement on the email -> nothing to check."""
+    if not requirement_id:
+        return
+    from models import Requirement
+    requirement = (await db.execute(
+        select(Requirement).where(Requirement.id == requirement_id)
+    )).scalars().first()
+    if requirement is None:
+        raise HTTPException(status_code=404, detail="Requirement not found.")
+    await assert_requirement_visible(db, current_user, requirement)
+
+
 async def check_duplicate_application(
     db: AsyncSession,
     requirement_id: int,

@@ -193,8 +193,12 @@ async def _build_resume_info(
         profile_experiences = exp_results.scalars().all()
 
     explicit_experiences = []
-    if experience_ids:
-        exp_results = await db.execute(select(ConsultantExperience).where(ConsultantExperience.id.in_(experience_ids)))
+    if experience_ids and consultant:
+        # SE-7: only this consultant's own entries, whatever ids were sent.
+        exp_results = await db.execute(select(ConsultantExperience).where(
+            ConsultantExperience.id.in_(experience_ids),
+            ConsultantExperience.consultant_id == consultant.id,
+        ))
         explicit_experiences = exp_results.scalars().all()
 
     # Merge avoiding duplicates

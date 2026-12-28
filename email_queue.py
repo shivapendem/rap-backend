@@ -202,9 +202,23 @@ async def _assert_email_queue_access(db: AsyncSession, current_user: User, item)
     scoped correctly by role; this brings the single-item endpoints in
     line with that same scoping.
     """
-    from models import Consultant
-    if current_user.role in ("ADMIN", "RECRUITER"):
+    from models import Consultant, RecruiterConsultant
+    if current_user.role == "ADMIN":
         return
+    if current_user.role == "RECRUITER":
+        # SE-10: same scope as the list (assigned consultants), plus emails
+        # this recruiter sent, since recruiters may apply for anyone.
+        if item.sent_by_user_id == current_user.id:
+            return
+        assigned = (await db.execute(
+            select(RecruiterConsultant.id).where(
+                RecruiterConsultant.recruiter_id == current_user.id,
+                RecruiterConsultant.consultant_id == item.consultant_id,
+                RecruiterConsultant.is_active == True,
+            ).limit(1)
+        )).first()
+        if assigned:
+            return
     if current_user.role == "CONSULTANT":
         result = await db.execute(select(Consultant).where(Consultant.user_id == current_user.id))
         consultant = result.scalars().first()
@@ -311,14 +325,20 @@ async def create_email_queue(
         cons_result = await db.execute(
             sa_select(Consultant).join(User, User.id == Consultant.user_id).where(
                 Consultant.user_id == current_user.id,
-                Consultant.status == "ACTIVE",
+                # SE-8: BENCH and ON_PROJECT too. They used to miss this
+                # lookup and fall back to the consultant_id in the request.
+                Consultant.status != "INACTIVE",
                 User.is_authorized == True
             )
         )
         consultant = cons_result.scalars().first()
-        consultant_id = consultant.id if consultant else body.consultant_id
-        if not consultant_id:
+        if not consultant:
             raise HTTPException(status_code=400, detail="Consultant profile not found.")
+        consultant_id = consultant.id
+
+    # SE-9: a private requirement can only be used by those who may see it.
+    from permission_service import assert_requirement_id_visible
+    await assert_requirement_id_visible(db, current_user, body.requirement_id)
 
     # An application can only be sent for a candidate whose profile is 100%
     # complete. Admin/recruiter sends are always on a candidate's behalf; a
@@ -1024,14 +1044,20 @@ async def send_email_now(
         cons_result = await db.execute(
             sa_select(Consultant).join(User, User.id == Consultant.user_id).where(
                 Consultant.user_id == current_user.id,
-                Consultant.status == "ACTIVE",
+                # SE-8: BENCH and ON_PROJECT too. They used to miss this
+                # lookup and fall back to the consultant_id in the request.
+                Consultant.status != "INACTIVE",
                 User.is_authorized == True
             )
         )
         consultant = cons_result.scalars().first()
-        consultant_id = consultant.id if consultant else body.consultant_id
-        if not consultant_id:
+        if not consultant:
             raise HTTPException(status_code=400, detail="Consultant profile not found.")
+        consultant_id = consultant.id
+
+    # SE-9: a private requirement can only be used by those who may see it.
+    from permission_service import assert_requirement_id_visible
+    await assert_requirement_id_visible(db, current_user, body.requirement_id)
 
     # BUG FIX (the actual thing blocking sends): once a consultant is
     # resolved, THEIR email used to be the ONLY accepted from_email — full
@@ -1729,8 +1755,9 @@ async def retry_failed_email_queue_item(
     Puts a FAILED email back in the send queue (Retry on the Email Queue
     page and in the email detail popup). The existing queue worker sends it
     again, so the normal send gap, attachments and status updates apply.
-    Admin and recruiter may retry any item; a consultant only their own
-    (same access rule as the other single-item endpoints).
+    Admin may retry any item; a recruiter those of assigned consultants or
+    their own sends; a consultant only their own (same access rule as the
+    other single-item endpoints).
     Mirrors the Applications Tracker replay: the linked application goes
     back to QUEUED and the match back to APPLIED, so the requirement does
     not show as applied before the mail has actually been sent.

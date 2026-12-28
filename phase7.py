@@ -159,7 +159,9 @@ async def get_email_preview(
 ):
     """Generate email preview before sending."""
     from email_template import build_application_email
-    from permission_service import resolve_apply_consultant, get_sales_recruiter_email
+    from permission_service import (
+        assert_requirement_visible, resolve_apply_consultant, get_sales_recruiter_email,
+    )
 
     consultant = await resolve_apply_consultant(db, current_user, request.consultant_id)
 
@@ -167,6 +169,7 @@ async def get_email_preview(
     requirement = result.scalars().first()
     if not requirement:
         raise HTTPException(status_code=404, detail="Requirement not found.")
+    await assert_requirement_visible(db, current_user, requirement)  # SE-9
 
     cc_email = current_user.email
     if current_user.role == "CONSULTANT":
@@ -229,6 +232,7 @@ async def confirm_send(
     → builds email → queues in EmailQueue → records PENDING application.
     """
     from permission_service import (
+        assert_requirement_id_visible,
         resolve_apply_consultant,
         check_duplicate_application,
         get_sales_recruiter_email,
@@ -247,6 +251,7 @@ async def confirm_send(
     try:
         consultant = await resolve_apply_consultant(db, current_user, request.consultant_id)
         cons_id = consultant.id
+        await assert_requirement_id_visible(db, current_user, request.requirement_id)  # SE-9
 
         # BUG FIX ("inactive user — restrict application send"): nothing
         # stopped an application from being sent for a consultant marked
