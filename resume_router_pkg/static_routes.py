@@ -568,6 +568,7 @@ async def upload_resume(
         select(Resume).where(
             Resume.user_id == owner_id,
             func.lower(Resume.title) == clean_title.lower(),
+            Resume.deleted_at.is_(None),  # BE-7: a deleted title can be reused
         )
     )
     if existing_title.scalars().first():
@@ -653,6 +654,10 @@ async def list_resumes(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    # BE-13: keep the page size within limits.
+    page = max(1, page)
+    page_size = max(1, min(page_size, 200))
+
     if current_user.role == "ADMIN":
         query = select(Resume)
     elif current_user.role == "RECRUITER":
@@ -679,6 +684,10 @@ async def list_resumes(
             else:
                 query = query.where(Resume.user_id == user_id)
 
+    # BE-7: a deleted resume is only marked (deleted_at), so hide it here.
+    # Applied after the user_id block above, which can rebuild the query.
+    query = query.where(Resume.deleted_at.is_(None))
+
     if search:
         query = query.where(Resume.title.ilike(f"%{search}%"))
 
@@ -691,6 +700,10 @@ async def list_resumes(
     if requirement_id:
         from sqlalchemy.orm import defer
         query = query.options(defer(Resume.job_description))
+        # BE-13: one person's resumes are all scored (the one for this job
+        # must not be cut off); only a list across everyone is capped.
+        if user_id is None and current_user.role != "CONSULTANT":
+            query = query.limit(500)
         resumes = (await db.execute(query)).scalars().all()
         total = len(resumes)
         page = 1

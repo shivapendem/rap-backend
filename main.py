@@ -17,7 +17,7 @@ if sys.platform.startswith("win"):
 
 from fastapi import FastAPI, Depends, HTTPException, status, Response, Request, UploadFile, File, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import or_, and_, func, update
+from sqlalchemy import or_, and_, func, update, text
 from pydantic import BaseModel, EmailStr, field_validator, Field
 # Direct Number / Extension -> "+1 (469) 392-4030"; see contact_format.py
 from contact_format import phone_for_storage, extension_for_storage
@@ -287,6 +287,10 @@ async def lifespan(app: FastAPI):
     from matching_router import ensure_rematch_queue
     await ensure_rematch_queue(engine)
 
+    # BE-13: revoked logins, failed-login counts, status before deactivation.
+    from auth import ensure_auth_tables
+    await ensure_auth_tables(engine)
+
     async with AsyncSessionLocal() as session:
         # BUG FIX ("authorize a candidate, restart the backend, they're back
         # to Unauthorized"): this used to also run an unconditional UPDATE
@@ -523,55 +527,44 @@ app.include_router(phase8_websocket_router)
 # ---------------------------------------------------------------------------
 
 
-# SECURITY FIX: /auth/login had no brute-force protection at all — no
-# rate limit, lockout, or CAPTCHA — so a scripted attacker could try
-# passwords indefinitely. This is an in-memory, per-process guard (same
-# pattern as the existing _rematch_in_progress coalescing in phase3.py):
-# fine for a single uvicorn worker; move to Redis if this ever scales to
-# multiple workers, since counts wouldn't be shared across processes.
+# SECURITY FIX: /auth/login had no brute-force protection at all. BE-13: the
+# failed attempts are now stored in the database, so the lockout is shared by
+# every backend process and survives a restart.
 # As a side effect this also caps the existing "Failed login attempt"
 # admin notification to at most _LOGIN_MAX_ATTEMPTS per window per email,
 # since the 429 below returns before that notification code ever runs.
 _LOGIN_ATTEMPT_WINDOW_SECONDS = 15 * 60
 _LOGIN_MAX_ATTEMPTS = 5
-_LOGIN_MAX_TRACKED_KEYS = 5000
-_login_failed_attempts: dict[str, list[float]] = {}
 
 
 def _norm_login_key(email: str) -> str:
     return (email or "").strip().lower()
 
 
-def _check_login_rate_limit(email: str) -> None:
-    key = _norm_login_key(email)
-    now = time.time()
-    attempts = [t for t in _login_failed_attempts.get(key, []) if now - t < _LOGIN_ATTEMPT_WINDOW_SECONDS]
-    if attempts:
-        _login_failed_attempts[key] = attempts
-    else:
-        _login_failed_attempts.pop(key, None)
-    if len(attempts) >= _LOGIN_MAX_ATTEMPTS:
+async def _check_login_rate_limit(db: AsyncSession, email: str) -> None:
+    attempts = (await db.execute(
+        text("SELECT COUNT(*) FROM login_failures WHERE email = :e "
+             "AND failed_at > clock_timestamp() - make_interval(secs => :w)"),
+        {"e": _norm_login_key(email)[:320], "w": _LOGIN_ATTEMPT_WINDOW_SECONDS},
+    )).scalar_one()
+    if attempts >= _LOGIN_MAX_ATTEMPTS:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many failed login attempts. Please try again in a few minutes.",
         )
 
 
-def _record_failed_login(email: str) -> None:
-    key = _norm_login_key(email)
-    now = time.time()
-    if key not in _login_failed_attempts and len(_login_failed_attempts) >= _LOGIN_MAX_TRACKED_KEYS:
-        # Evict expired entries first, then oldest if still at cap
-        expired = [k for k, ts in _login_failed_attempts.items() if not ts or now - ts[-1] >= _LOGIN_ATTEMPT_WINDOW_SECONDS]
-        for k in expired:
-            _login_failed_attempts.pop(k, None)
-        if len(_login_failed_attempts) >= _LOGIN_MAX_TRACKED_KEYS:
-            _login_failed_attempts.pop(next(iter(_login_failed_attempts)), None)
-    _login_failed_attempts.setdefault(key, []).append(now)
+async def _record_failed_login(db: AsyncSession, email: str) -> None:
+    await db.execute(
+        text("DELETE FROM login_failures WHERE failed_at < clock_timestamp() - make_interval(secs => :w)"),
+        {"w": _LOGIN_ATTEMPT_WINDOW_SECONDS},
+    )
+    await db.execute(text("INSERT INTO login_failures (email) VALUES (:e)"), {"e": _norm_login_key(email)[:320]})
+    await db.commit()
 
 
-def _clear_failed_logins(email: str) -> None:
-    _login_failed_attempts.pop(_norm_login_key(email), None)
+async def _clear_failed_logins(db: AsyncSession, email: str) -> None:
+    await db.execute(text("DELETE FROM login_failures WHERE email = :e"), {"e": _norm_login_key(email)[:320]})
 
 
 @app.post("/auth/login", response_model=LoginResponse)
@@ -582,7 +575,7 @@ async def login(
     db: AsyncSession = Depends(get_db),
 ):
     norm_email = _norm_login_key(request.email)
-    _check_login_rate_limit(norm_email)
+    await _check_login_rate_limit(db, norm_email)
 
     result = await db.execute(select(User).where(func.lower(User.email) == norm_email))
     user = result.scalars().first()
@@ -595,7 +588,7 @@ async def login(
         verify_password, request.password, user.password_hash
     )
     if not password_ok:
-        _record_failed_login(norm_email)
+        await _record_failed_login(db, norm_email)
         try:
             from notification_helper import notify_by_role
             await notify_by_role(db, roles=["ADMIN"], title="Failed login attempt", body=f"Failed login attempt for email: {norm_email}")
@@ -621,7 +614,7 @@ async def login(
                 detail="Account is deactivated. Contact your administrator.",
             )
 
-    _clear_failed_logins(norm_email)
+    await _clear_failed_logins(db, norm_email)
 
     token = create_access_token(data={"sub": user.email, "role": user.role})
 
@@ -667,8 +660,12 @@ async def login(
 
 
 @app.post("/auth/logout")
-async def logout(request: Request):
-    # Simply return success; the client handles clearing the JWT for the session.
+async def logout(request: Request, db: AsyncSession = Depends(get_db)):
+    # BE-13: the token stops working now, not just when it expires.
+    header = request.headers.get("authorization") or ""
+    if header.lower().startswith("bearer "):
+        from auth import revoke_token
+        await revoke_token(db, header[7:].strip())
     # We no longer pause Gmail access so that emails can continue sending in the background.
     return {"message": "Logged out successfully"}
 

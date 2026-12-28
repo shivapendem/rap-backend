@@ -379,6 +379,12 @@ def _ws_can_receive(meta: dict, event_type: str, payload: dict) -> bool:
     if role == "ADMIN":
         return True
     target_cid = payload.get("consultant_id") if isinstance(payload, dict) else None
+    # BE-10: events carry the id as text, connections hold numbers.
+    if target_cid is not None:
+        try:
+            target_cid = int(target_cid)
+        except (TypeError, ValueError):
+            return False
     if role == "RECRUITER":
         if target_cid is not None:
             return target_cid in meta.get("assigned_consultant_ids", set())

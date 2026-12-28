@@ -735,7 +735,7 @@ async def retry_failed_application(
         .order_by(EmailQueue.id.desc())
     )).scalars().first()
     if not item:
-        raise HTTPException(status_code=404, detail="The original email is no longer in the queue, so it can't be retried")
+        raise HTTPException(status_code=404, detail="There is no queued email to retry. Please apply for this job again.")
 
     # Same re-queue as the Email Queue's Retry (queue item QUEUED, application
     # QUEUED, match back to APPLIED), so both screens behave identically.
@@ -990,7 +990,8 @@ async def dashboard_websocket(
         user = (await db.execute(
             select(User).where(func.lower(User.email) == email)
         )).scalars().first()
-        if not user or not user.is_authorized:
+        from auth import is_token_revoked
+        if not user or not user.is_authorized or await is_token_revoked(db, token):
             await websocket.send_text(json.dumps({"error": "unauthorized"}))
             await websocket.close(code=4003)
             return
