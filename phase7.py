@@ -683,7 +683,7 @@ async def get_application_email_preview(
     """
     import mimetypes
     from s3_service import get_s3_file_metadata
-    from email_queue import EMAIL_ATTACHMENT_S3_PREFIX, original_filename_from_ref
+    from email_queue import EMAIL_ATTACHMENT_S3_PREFIX, original_filename_from_ref, safe_upload_path
 
     result = await db.execute(select(Application).where(Application.id == application_id))
     app = result.scalars().first()
@@ -714,10 +714,10 @@ async def get_application_email_preview(
         if not ref:
             continue
         size_bytes, content_type = None, None
-        local_path = os.path.join("/tmp/email_attachments", ref)
+        local_path = safe_upload_path(ref)  # SE-1
         if ref.startswith(EMAIL_ATTACHMENT_S3_PREFIX):
             size_bytes, content_type = await asyncio.to_thread(get_s3_file_metadata, ref)
-        elif os.path.exists(local_path):
+        elif local_path and os.path.exists(local_path):
             size_bytes = os.path.getsize(local_path)
             content_type = mimetypes.guess_type(local_path)[0]
         attachments.append({
@@ -820,15 +820,14 @@ async def download_application_resume(
     # resolution the send pipeline itself uses (email_queue.py).
     if local_path is None and s3_key is None and app.resume_attachment_path:
         ref = app.resume_attachment_path
-        from email_queue import EMAIL_ATTACHMENT_S3_PREFIX
+        from email_queue import EMAIL_ATTACHMENT_S3_PREFIX, safe_upload_path
         import os as _os
-        local_candidate = _os.path.join("/tmp/email_attachments", ref)
+        # SE-1: only a storage key, or a file inside the upload folder.
+        local_candidate = safe_upload_path(ref)
         if ref.startswith(EMAIL_ATTACHMENT_S3_PREFIX):
             s3_key = ref
-        elif _os.path.exists(local_candidate):
+        elif local_candidate and _os.path.exists(local_candidate):
             local_path = local_candidate
-        elif Path(ref).exists():
-            local_path = ref
         from email_queue import original_filename_from_ref
         filename = original_filename_from_ref(ref) or filename
 

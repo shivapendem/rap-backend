@@ -238,6 +238,9 @@ async def create_email_queue(
     current_user: User = Depends(get_current_user),
 ):
     """Add email to queue."""
+    if body.attachments is not None:
+        body.attachments = await _check_new_attachments(db, current_user, body.attachments)  # SE-1
+
     from models import EmailQueue
     from models import Consultant
     from sqlalchemy import select as sa_select
@@ -970,6 +973,9 @@ async def send_email_now(
     Apply-to-Requirement page so instant-send spam triggers and request
     blocking are avoided while the background worker handles delivery.
     """
+    if body.attachments is not None:
+        body.attachments = await _check_new_attachments(db, current_user, body.attachments)  # SE-1
+
     from models import EmailQueue, Consultant, User
     from sqlalchemy import select as sa_select
 
@@ -1870,6 +1876,31 @@ import re as _re
 _ATTACHMENT_UUID_PREFIX_RE = _re.compile(
     r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}__'
 )
+
+
+def safe_upload_path(ref: str):
+    """SE-1: the file a stored reference names inside UPLOAD_DIR, or None if
+    it is absolute, uses "..", or resolves (links too) to somewhere else."""
+    if not ref or "\x00" in ref or os.path.isabs(ref) or ".." in ref.replace("\\", "/").split("/"):
+        return None
+    base = os.path.realpath(UPLOAD_DIR)
+    path = os.path.realpath(os.path.join(base, ref))
+    return path if path.startswith(base + os.sep) else None
+
+
+async def _check_new_attachments(db: AsyncSession, current_user: User, refs) -> list:
+    """SE-1: a request may only attach uploaded files that the caller has
+    access to. Server paths and other storage keys are refused."""
+    checked = []
+    for ref in refs or []:
+        if not ref:
+            continue
+        name = ref[len(EMAIL_ATTACHMENT_S3_PREFIX):] if ref.startswith(EMAIL_ATTACHMENT_S3_PREFIX) else ""
+        if name in ("", ".", "..") or "/" in name or "\\" in name or "\x00" in name:
+            raise HTTPException(status_code=400, detail="Invalid attachment. Please upload the file again.")
+        await _assert_attachment_ref_access(db, current_user, ref)
+        checked.append(ref)
+    return checked
 
 
 def sanitize_attachment_filename(name: str) -> str:
