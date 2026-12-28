@@ -427,7 +427,6 @@ async def list_consultants(
                     _sa_col("user_id"),
                     _sa_col("experience_count"),
                     _sa_col("active_application_count"),
-                    _sa_col("latest_ats_score"),
                 )
                 v_rows = (await db.execute(
                     select(
@@ -435,14 +434,30 @@ async def list_consultants(
                         _v_cdm.c.user_id,
                         _v_cdm.c.experience_count,
                         _v_cdm.c.active_application_count,
-                        _v_cdm.c.latest_ats_score,
                     ).where(_v_cdm.c.consultant_id.in_(cons_ids))
                 )).all()
-                for cid, uid, exp_c, app_c, ats_s in v_rows:
+                for cid, uid, exp_c, app_c in v_rows:
                     exp_counts[cid] = int(exp_c or 0)
                     active_app_counts[cid] = int(app_c or 0)
-                    if uid is not None and ats_s is not None:
-                        latest_ats_scores[uid] = float(ats_s)
+                # BE-7: the view's score still counts deleted resumes, so read
+                # it here: score of each user's newest resume that is not deleted.
+                if user_ids:
+                    newest_sq = (
+                        select(
+                            Resume.user_id,
+                            Resume.ats_score,
+                            func.row_number().over(
+                                partition_by=Resume.user_id,
+                                order_by=Resume.created_at.desc(),
+                            ).label("rn"),
+                        )
+                        .where(Resume.user_id.in_(user_ids), Resume.deleted_at.is_(None))
+                        .subquery()
+                    )
+                    newest_rows = (await db.execute(
+                        select(newest_sq.c.user_id, newest_sq.c.ats_score).where(newest_sq.c.rn == 1)
+                    )).all()
+                    latest_ats_scores = {uid: float(s) for uid, s in newest_rows if s is not None}
                 _loaded_from_view = True
             except Exception:
                 await db.rollback()
@@ -469,7 +484,7 @@ async def list_consultants(
                 ).label("rn")
                 ranked_sq = (
                     select(Resume.user_id, Resume.ats_score, rn)
-                    .where(Resume.user_id.in_(user_ids), Resume.ats_score.isnot(None))
+                    .where(Resume.user_id.in_(user_ids), Resume.ats_score.isnot(None), Resume.deleted_at.is_(None))
                     .subquery()
                 )
                 ats_rows = (await db.execute(
@@ -540,6 +555,22 @@ async def update_consultant_by_id(
 
     consultant = await _get_consultant_or_404(db, consultant_id)
 
+    # BE-11: remember what matching reads, so a real change queues a rematch
+    # (same fields as the consultant's own save; this screen has no title).
+    def _match_fields():
+        years = consultant.total_experience_years
+        return (
+            consultant.primary_skills,
+            consultant.work_authorization,
+            tuple(consultant.preferred_employment_types or ()),
+            tuple(consultant.preferred_roles or ()),
+            tuple(consultant.preferred_locations or ()),
+            float(years) if years is not None else None,
+            consultant.current_location,
+        )
+
+    match_before = _match_fields()
+
     # FIX: partial update — only the fields actually sent are written.
     sent = set(payload.model_fields_set)
     _apply_profile_fields(consultant, payload, sent)
@@ -560,6 +591,9 @@ async def update_consultant_by_id(
 
     await db.commit()
     await db.refresh(consultant)
+
+    if _match_fields() != match_before:
+        _trigger_consultant_rematch(consultant.id)
 
     count_result = await db.execute(
         select(func.count()).where(ConsultantExperience.consultant_id == consultant_id)
@@ -710,6 +744,8 @@ async def deactivate_consultant(
 ):
     _require_role(current_user, "ADMIN")
     consultant = await _get_consultant_or_404(db, consultant_id)
+    from auth import remember_status_before_inactive
+    await remember_status_before_inactive(db, consultant)  # BE-13
     consultant.status = "INACTIVE"
     await db.commit()
     await db.refresh(consultant)
@@ -729,7 +765,8 @@ async def activate_consultant(
 ):
     _require_role(current_user, "ADMIN")
     consultant = await _get_consultant_or_404(db, consultant_id)
-    consultant.status = "ACTIVE"
+    from auth import status_on_reactivation
+    consultant.status = await status_on_reactivation(db, consultant)  # BE-13
     await db.commit()
     await db.refresh(consultant)
     return await _consultant_to_profile_response(db, consultant)

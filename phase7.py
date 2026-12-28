@@ -240,8 +240,13 @@ async def confirm_send(
     import io as _io
     import uuid as _uuid
 
+    # BE-12: kept as a plain number, because the rollback in the error handler
+    # expires the ORM object and reading it there raised a second error.
+    cons_id = None
+
     try:
         consultant = await resolve_apply_consultant(db, current_user, request.consultant_id)
+        cons_id = consultant.id
 
         # BUG FIX ("inactive user — restrict application send"): nothing
         # stopped an application from being sent for a consultant marked
@@ -414,6 +419,9 @@ async def confirm_send(
             application.email_body_preview = email_content["preview"]
             application.status = "PENDING"
             application.applied_at = datetime.now(timezone.utc)
+            # BE-12: a retry must not keep the earlier attempt's failure.
+            application.error_message = None
+            application.sent_at = None
             if attachment_refs:
                 application.resume_attachment_path = attachment_refs[0]
                 application.attachments_sent = attachment_refs
@@ -459,7 +467,7 @@ async def confirm_send(
         raise
     except Exception as e:
         await db.rollback()
-        resolved_cons_id = consultant.id if "consultant" in locals() and consultant else request.consultant_id
+        resolved_cons_id = cons_id
         from error_logger import log_db_error
         await log_db_error(
             stage="confirm_send",
@@ -470,27 +478,37 @@ async def confirm_send(
         )
         if resolved_cons_id is not None:
             try:
-                existing_app = (await db.execute(
-                    select(Application).where(
-                        Application.requirement_id == request.requirement_id,
-                        Application.consultant_id == resolved_cons_id,
-                    )
-                )).scalars().first()
-                if existing_app:
-                    if existing_app.status != "SENT":
-                        existing_app.status = "FAILED"
-                        existing_app.error_message = str(e)
-                        existing_app.sent_at = datetime.now(timezone.utc)
-                else:
-                    failed_app = Application(
-                        requirement_id=request.requirement_id,
-                        consultant_id=resolved_cons_id,
-                        status="FAILED",
-                        error_message=str(e),
-                        sent_at=datetime.now(timezone.utc),
-                    )
-                    db.add(failed_app)
-                await db.commit()
+                # BE-12: if the email did reach the queue (the error came after
+                # the save), the worker will send it, so it has not failed.
+                queued_id = (await db.execute(
+                    select(EmailQueue.id).where(
+                        EmailQueue.requirement_id == request.requirement_id,
+                        EmailQueue.consultant_id == resolved_cons_id,
+                        EmailQueue.status.in_(("QUEUED", "PROCESSING", "SENT")),
+                    ).limit(1)
+                )).scalar_one_or_none()
+                if queued_id is None:
+                    existing_app = (await db.execute(
+                        select(Application).where(
+                            Application.requirement_id == request.requirement_id,
+                            Application.consultant_id == resolved_cons_id,
+                        )
+                    )).scalars().first()
+                    if existing_app:
+                        if existing_app.status != "SENT":
+                            existing_app.status = "FAILED"
+                            existing_app.error_message = str(e)
+                            existing_app.sent_at = datetime.now(timezone.utc)
+                    else:
+                        failed_app = Application(
+                            requirement_id=request.requirement_id,
+                            consultant_id=resolved_cons_id,
+                            status="FAILED",
+                            error_message=str(e),
+                            sent_at=datetime.now(timezone.utc),
+                        )
+                        db.add(failed_app)
+                    await db.commit()
             except Exception:
                 await db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to send application: {str(e)}")
@@ -516,6 +534,10 @@ async def get_application_history(
     - RECRUITER sees applications for their assigned consultants
     - ADMIN sees all applications
     """
+    # BE-13: keep the page size within limits.
+    page = max(1, page)
+    page_size = max(1, min(page_size, 200))
+
     query = select(Application)
 
     if current_user.role == "CONSULTANT":

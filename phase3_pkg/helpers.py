@@ -482,7 +482,7 @@ async def _consultant_to_profile_response(
     elif c.user_id:
         latest_resume_result = await db.execute(
             select(Resume.ats_score)
-            .where(Resume.user_id == c.user_id, Resume.ats_score.isnot(None))
+            .where(Resume.user_id == c.user_id, Resume.ats_score.isnot(None), Resume.deleted_at.is_(None))
             .order_by(Resume.created_at.desc())
             .limit(1)
         )

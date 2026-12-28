@@ -108,7 +108,7 @@ def _recruiter_consultant_scope(recruiter_id):
 
 async def _get_resume_for_user(db: AsyncSession, resume_id: int, current_user: User):
     if current_user.role == "ADMIN":
-        result = await db.execute(select(Resume).where(Resume.id == resume_id))
+        result = await db.execute(select(Resume).where(Resume.id == resume_id, Resume.deleted_at.is_(None)))
         return result.scalar_one_or_none()
     elif current_user.role == "RECRUITER":
         consultant_users_query = select(Consultant.user_id).where(
@@ -116,6 +116,7 @@ async def _get_resume_for_user(db: AsyncSession, resume_id: int, current_user: U
         )
         result = await db.execute(select(Resume).where(
             Resume.id == resume_id,
+            Resume.deleted_at.is_(None),
             or_(
                 Resume.user_id == current_user.id,
                 Resume.user_id.in_(consultant_users_query)
@@ -123,7 +124,9 @@ async def _get_resume_for_user(db: AsyncSession, resume_id: int, current_user: U
         ))
         return result.scalar_one_or_none()
     else:
-        result = await db.execute(select(Resume).where(Resume.id == resume_id, Resume.user_id == current_user.id))
+        result = await db.execute(select(Resume).where(
+            Resume.id == resume_id, Resume.user_id == current_user.id, Resume.deleted_at.is_(None)
+        ))
         return result.scalar_one_or_none()
 
 

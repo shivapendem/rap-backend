@@ -69,7 +69,9 @@ async def admin_live(websocket: WebSocket):
             db_user = (
                 await db.execute(select(User).where(User.email == email))
             ).scalars().first()
-        if not db_user or not db_user.is_authorized or db_user.role != "ADMIN":
+            from auth import is_token_revoked
+            revoked = await is_token_revoked(db, token)
+        if revoked or not db_user or not db_user.is_authorized or db_user.role != "ADMIN":
             await websocket.send_text(json.dumps({"error": "Admin access revoked or unauthorized"}))
             await websocket.close(code=4003)
             return

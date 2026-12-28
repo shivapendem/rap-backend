@@ -90,12 +90,11 @@ async def upload_resume(
     except Exception:
         raise HTTPException(400, "File does not appear to be a valid DOCX (Word) document.")
 
-    # Release read transaction before S3 delete/upload.
+    # Release read transaction before S3 upload/delete.
     await db.commit()
 
-    # Delete old file if present
-    if consultant.base_resume_file_path:
-        await asyncio.to_thread(_delete_file_if_exists, consultant.base_resume_file_path)
+    # BE-9: the old file is removed only after the new one is stored and saved.
+    old_file_path = consultant.base_resume_file_path
 
     # Store file
     file_path = await asyncio.to_thread(
@@ -121,6 +120,13 @@ async def upload_resume(
     # upload.
     consultant.base_resume_content = None
     await db.commit()
+
+    if old_file_path and old_file_path != file_path:
+        try:
+            await asyncio.to_thread(_delete_file_if_exists, old_file_path)
+        except Exception as exc:
+            logger.warning("Old resume not removed consultant_id=%s file=%s: %s", consultant.id, old_file_path, exc)
+
     await db.refresh(consultant)
 
     logger.info("Resume uploaded consultant_id=%s file=%s skills_detected=%d", consultant.id, file_path, len(detected))

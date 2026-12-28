@@ -651,10 +651,13 @@ class UserService:
             # toggle. Mirror it here the same way deactivate/activate
             # already do for the Consultants page's own toggle.
             # FIX: name/email edit reset BENCH / ON_PROJECT to ACTIVE.
+            # BE-13: give back the status held before deactivation.
+            from auth import remember_status_before_inactive, status_on_reactivation
             if not req.is_authorized:
+                await remember_status_before_inactive(db, consultant)
                 consultant.status = "INACTIVE"
-            elif consultant.status in (None, "", "INACTIVE"):
-                consultant.status = "ACTIVE"
+            else:
+                consultant.status = await status_on_reactivation(db, consultant)
             await ConsultantRepository.update(db, consultant)
             # PERF: base resume rebuild + re-match moved to the background after commit.
             _bg_consultant_id = consultant.id
@@ -695,6 +698,8 @@ class UserService:
         await UserRepository.soft_delete(db, user)
         consultant = await ConsultantRepository.get_by_user_id(db, user.id)
         if consultant is not None and consultant.status != "INACTIVE":
+            from auth import remember_status_before_inactive
+            await remember_status_before_inactive(db, consultant)  # BE-13
             consultant.status = "INACTIVE"
 
         await log_action(
@@ -726,7 +731,13 @@ class UserService:
         if user.role == "CONSULTANT":
             consultant = await ConsultantRepository.get_by_user_id(db, user.id)
             if consultant:
-                consultant.status = "ACTIVE" if user.is_authorized else "INACTIVE"
+                # BE-13: don't turn BENCH / ON_PROJECT into ACTIVE.
+                from auth import remember_status_before_inactive, status_on_reactivation
+                if user.is_authorized:
+                    consultant.status = await status_on_reactivation(db, consultant)
+                else:
+                    await remember_status_before_inactive(db, consultant)
+                    consultant.status = "INACTIVE"
                 await ConsultantRepository.update(db, consultant)
 
         await log_action(
@@ -917,6 +928,9 @@ class ConsultantAssignmentService:
         if availability_status is not None:
             consultant.availability_status = availability_status
         if status is not None:
+            if status == "INACTIVE":
+                from auth import remember_status_before_inactive
+                await remember_status_before_inactive(db, consultant)  # BE-13
             consultant.status = status
         if work_authorization is not None:
             consultant.work_authorization = work_authorization

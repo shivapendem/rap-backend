@@ -1766,13 +1766,22 @@ async def delete_email_queue_item(
 ):
     """Delete email queue item."""
     from models import Application, EmailQueue, RequirementConsultantMatch
+    # BE-8: lock the row, so the send worker cannot claim it while we delete.
     result = await db.execute(
-        select(EmailQueue).where(EmailQueue.id == item_id)
+        select(EmailQueue).where(EmailQueue.id == item_id).with_for_update(of=EmailQueue)
     )
     item = result.scalars().first()
     if not item:
         raise HTTPException(status_code=404, detail="Email queue item not found")
     await _assert_email_queue_access(db, current_user, item)
+
+    # BE-8: the worker is sending this one now; deleting it would leave the
+    # application out of step with what actually goes out.
+    if item.status == "PROCESSING":
+        raise HTTPException(
+            status_code=409,
+            detail="This email is being sent right now and cannot be deleted. Try again in a moment.",
+        )
 
     if item.requirement_id and item.status != "SENT":
         other_active = (await db.execute(
@@ -1780,7 +1789,7 @@ async def delete_email_queue_item(
                 EmailQueue.consultant_id == item.consultant_id,
                 EmailQueue.requirement_id == item.requirement_id,
                 EmailQueue.id != item.id,
-                EmailQueue.status.in_(("QUEUED", "SENT")),
+                EmailQueue.status.in_(("QUEUED", "PROCESSING", "SENT")),
             ).limit(1)
         )).scalar_one_or_none()
 

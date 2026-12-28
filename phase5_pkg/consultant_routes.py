@@ -172,6 +172,7 @@ async def get_consultant_requirements(
                 Resume.user_id == current_user.id,
                 Resume.requirement_id.in_(page_requirement_ids),
                 Resume.status == "completed",
+                Resume.deleted_at.is_(None),  # BE-7
             )
         )).scalars().all()
         for r in manual_rows:

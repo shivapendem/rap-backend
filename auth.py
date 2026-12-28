@@ -9,14 +9,17 @@
 # No circular dependency.
 # ---------------------------------------------------------------------------
 
+import hashlib
 import logging
 import os
+import uuid
 import warnings
 from datetime import datetime, timedelta, timezone
 
 import jwt
 from fastapi import Depends, HTTPException, Request, status
 from passlib.context import CryptContext
+from sqlalchemy import column, exists, table, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
@@ -69,7 +72,9 @@ def get_password_hash(password: str) -> str:
 def create_access_token(data: dict, expires_delta: timedelta = None) -> str:
     to_encode = data.copy()
     expire = datetime.now(timezone.utc) + (expires_delta or timedelta(hours=ACCESS_TOKEN_EXPIRE_HOURS))
-    to_encode.update({"exp": expire})
+    # BE-13: jti makes every login's token different, so one can be revoked
+    # without touching another issued in the same second.
+    to_encode.update({"exp": expire, "jti": uuid.uuid4().hex})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
 
@@ -82,6 +87,92 @@ def decode_access_token(token: str) -> dict:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired")
     except jwt.InvalidTokenError:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+
+
+# ---------------------------------------------------------------------------
+# BE-13: account security tables. Same definitions as db_structure.sql.
+# ---------------------------------------------------------------------------
+
+_AUTH_DDL = (
+    """
+    CREATE TABLE IF NOT EXISTS revoked_tokens (
+        token_hash text PRIMARY KEY,
+        expires_at timestamptz NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS login_failures (
+        id        bigserial PRIMARY KEY,
+        email     text NOT NULL,
+        failed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_login_failures_email ON login_failures (email, failed_at)",
+    """
+    CREATE TABLE IF NOT EXISTS consultant_prior_status (
+        consultant_id bigint PRIMARY KEY,
+        status        text NOT NULL
+    )
+    """,
+)
+
+
+async def ensure_auth_tables(engine) -> None:
+    async with engine.begin() as conn:
+        await conn.execute(text("SELECT pg_advisory_xact_lock(726004, 0)"))
+        for statement in _AUTH_DDL:
+            await conn.execute(text(statement))
+
+
+_revoked = table("revoked_tokens", column("token_hash"))
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+async def revoke_token(db: AsyncSession, token: str) -> None:
+    """Make one token unusable before it expires. Commits."""
+    try:
+        payload = decode_access_token(token)
+    except HTTPException:
+        return  # already unusable
+    await db.execute(text("DELETE FROM revoked_tokens WHERE expires_at < NOW()"))
+    await db.execute(
+        text("INSERT INTO revoked_tokens (token_hash, expires_at) VALUES (:h, to_timestamp(:e)) "
+             "ON CONFLICT (token_hash) DO NOTHING"),
+        {"h": _token_hash(token), "e": payload["exp"]},
+    )
+    await db.commit()
+
+
+async def is_token_revoked(db: AsyncSession, token: str) -> bool:
+    return bool((await db.execute(
+        text("SELECT EXISTS (SELECT 1 FROM revoked_tokens WHERE token_hash = :h)"),
+        {"h": _token_hash(token)},
+    )).scalar())
+
+
+async def remember_status_before_inactive(db: AsyncSession, consultant) -> None:
+    """Call BEFORE setting a consultant INACTIVE. Does not commit."""
+    if consultant.status and consultant.status != "INACTIVE":
+        await db.execute(
+            text("INSERT INTO consultant_prior_status (consultant_id, status) VALUES (:c, :s) "
+                 "ON CONFLICT (consultant_id) DO UPDATE SET status = EXCLUDED.status"),
+            {"c": consultant.id, "s": consultant.status},
+        )
+
+
+async def status_on_reactivation(db: AsyncSession, consultant) -> str:
+    """The status a reactivated consultant should have. A consultant who is not
+    inactive keeps the current one; otherwise the one held before, else ACTIVE."""
+    if consultant.status and consultant.status != "INACTIVE":
+        return consultant.status
+    previous = (await db.execute(
+        text("DELETE FROM consultant_prior_status WHERE consultant_id = :c RETURNING status"),
+        {"c": consultant.id},
+    )).scalar()
+    return previous or "ACTIVE"
 
 
 async def get_current_user(
@@ -106,7 +197,12 @@ async def get_current_user(
     # Single OUTER JOIN query fetches both User and linked Consultant.status
     # in one round-trip instead of 2 sequential queries per request.
     result = await db.execute(
-        select(User, Consultant.status)
+        select(
+            User,
+            Consultant.status,
+            # BE-13: logged-out token? Checked in the same round-trip.
+            exists().where(_revoked.c.token_hash == _token_hash(token)).label("revoked"),
+        )
         .outerjoin(Consultant, Consultant.user_id == User.id)
         .where(User.email == email)
         .limit(1)
@@ -114,7 +210,10 @@ async def get_current_user(
     row = result.first()
     if not row:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
-    user, consultant_status = row
+    user, consultant_status, revoked = row
+    if revoked:
+        # Same wording as an expired token, which the frontend already handles.
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired")
 
     # BUG FIX ("deactivating a consultant doesn't stop them from logging
     # in" / "should automatically kick a currently-logged-in consultant

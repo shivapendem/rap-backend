@@ -1559,3 +1559,19 @@ CREATE TABLE IF NOT EXISTS rematch_runs (
     cancelled   boolean NOT NULL DEFAULT false,
     started_at  timestamptz NOT NULL DEFAULT now()
 );
+
+-- BE-13: revoked logins, failed-login counts, status before deactivation.
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+    token_hash text PRIMARY KEY,
+    expires_at timestamptz NOT NULL
+);
+CREATE TABLE IF NOT EXISTS login_failures (
+    id        bigserial PRIMARY KEY,
+    email     text NOT NULL,
+    failed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE INDEX IF NOT EXISTS ix_login_failures_email ON login_failures (email, failed_at);
+CREATE TABLE IF NOT EXISTS consultant_prior_status (
+    consultant_id bigint PRIMARY KEY,
+    status        text NOT NULL
+);
