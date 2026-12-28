@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from typing import List, Optional, Set
 
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select, cast, Text, and_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -685,6 +685,49 @@ async def get_recruiter_applications(
     )
 
 
+async def _replay_scope(db: AsyncSession, current_user: User) -> Optional[int]:
+    """Role check; for a consultant, the only consultant id they may replay for."""
+    _require_role(current_user, "RECRUITER", "ADMIN", "CONSULTANT")
+    if current_user.role == "CONSULTANT":
+        return (await _get_consultant_for_user(db, current_user)).id
+    return None
+
+
+async def _replay_one(
+    db: AsyncSession, application_id: int, current_user: User, own_consultant_id: Optional[int]
+) -> None:
+    """Put one FAILED application's email back in the send queue. Does not commit."""
+    from models import EmailQueue
+
+    app = (await db.execute(select(Application).where(Application.id == application_id))).scalars().first()
+    if not app:
+        raise HTTPException(status_code=404, detail="Application not found")
+    if current_user.role == "RECRUITER" and app.recruiter_id != current_user.id:
+        raise HTTPException(status_code=404, detail="Application not found")
+    if current_user.role == "CONSULTANT":
+        if app.consultant_id != own_consultant_id:
+            raise HTTPException(status_code=404, detail="Application not found")
+    if app.status != "FAILED":
+        raise HTTPException(status_code=400, detail="Only failed applications can be retried")
+
+    item = (await db.execute(
+        select(EmailQueue)
+        .where(
+            EmailQueue.consultant_id == app.consultant_id,
+            EmailQueue.requirement_id == app.requirement_id,
+            EmailQueue.status == "FAILED",
+        )
+        .order_by(EmailQueue.id.desc())
+    )).scalars().first()
+    if not item:
+        raise HTTPException(status_code=404, detail="The original email is no longer in the queue, so it can't be retried")
+
+    # Same re-queue as the Email Queue's Retry (queue item QUEUED, application
+    # QUEUED, match back to APPLIED), so both screens behave identically.
+    from email_queue import requeue_failed_queue_item
+    await requeue_failed_queue_item(db, item, app)
+
+
 @router.post(
     "/api/recruiter/applications/{application_id}/retry",
     summary="Replay a failed application email",
@@ -709,41 +752,49 @@ async def retry_failed_application(
     The application is marked QUEUED (not PENDING) so the tracker can show
     "Replaying" instead of the "Apply" button until the worker sends it.
     """
-    from models import EmailQueue
-
-    _require_role(current_user, "RECRUITER", "ADMIN", "CONSULTANT")
-
-    app = (await db.execute(select(Application).where(Application.id == application_id))).scalars().first()
-    if not app:
-        raise HTTPException(status_code=404, detail="Application not found")
-    if current_user.role == "RECRUITER" and app.recruiter_id != current_user.id:
-        raise HTTPException(status_code=404, detail="Application not found")
-    if current_user.role == "CONSULTANT":
-        consultant = await _get_consultant_for_user(db, current_user)
-        if app.consultant_id != consultant.id:
-            raise HTTPException(status_code=404, detail="Application not found")
-    if app.status != "FAILED":
-        raise HTTPException(status_code=400, detail="Only failed applications can be retried")
-
-    item = (await db.execute(
-        select(EmailQueue)
-        .where(
-            EmailQueue.consultant_id == app.consultant_id,
-            EmailQueue.requirement_id == app.requirement_id,
-            EmailQueue.status == "FAILED",
-        )
-        .order_by(EmailQueue.id.desc())
-    )).scalars().first()
-    if not item:
-        raise HTTPException(status_code=404, detail="The original email is no longer in the queue, so it can't be retried")
-
-    # Same re-queue as the Email Queue's Retry (queue item QUEUED, application
-    # QUEUED, match back to APPLIED), so both screens behave identically.
-    from email_queue import requeue_failed_queue_item
-    await requeue_failed_queue_item(db, item, app)
-
+    own_consultant_id = await _replay_scope(db, current_user)
+    await _replay_one(db, application_id, current_user, own_consultant_id)
     await db.commit()
     return {"success": True, "message": "Queued again. It will be sent shortly."}
+
+
+class BulkReplayRequest(BaseModel):
+    ids: List[int] = Field(min_length=1, max_length=500)
+
+
+@router.post(
+    "/api/recruiter/applications/retry-bulk",
+    summary="Replay many failed application emails",
+    tags=["Phase5 - Recruiter Dashboard"],
+)
+@router.post(
+    "/api/consultant/applications/retry-bulk",
+    summary="Replay many failed application emails (consultant)",
+    tags=["Phase5 - Consultant Dashboard"],
+)
+async def retry_failed_applications_bulk(
+    body: BulkReplayRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Same as the single replay above, for many applications in one request.
+    An application that can't be replayed is reported in `failed` and does
+    not stop the others.
+    """
+    own_consultant_id = await _replay_scope(db, current_user)
+    ok_ids: List[int] = []
+    failed: List[dict] = []
+    for application_id in dict.fromkeys(body.ids):
+        try:
+            await _replay_one(db, application_id, current_user, own_consultant_id)
+            # The next row must see this queue item as already re-queued.
+            await db.flush()
+            ok_ids.append(application_id)
+        except HTTPException as exc:
+            failed.append({"id": application_id, "detail": exc.detail})
+    await db.commit()
+    return {"ok_ids": ok_ids, "failed": failed}
 
 
 @router.get(

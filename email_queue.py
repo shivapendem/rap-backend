@@ -22,6 +22,9 @@ from models import User
 
 router = APIRouter()
 
+# Email text shown under the subject in the Email Queue list.
+CONTENT_PREVIEW_CHARS = 400
+
 
 # ---------------------------------------------------------------------------
 # Schemas
@@ -574,14 +577,26 @@ async def list_email_queue(
     sent_by_role: Optional[str] = Query(None, description="Comma-separated roles to filter by: ADMIN, RECRUITER, CONSULTANT"),
     search: Optional[str] = Query(None, description="Free-text match against subject, to/from email, and consultant name"),
     status: Optional[str] = Query(None, description="QUEUED, PROCESSING, SENT, or FAILED — filters this consultant's own queue view"),
+    light: bool = Query(False, description="Return a short content_preview instead of the full email content"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """List all emails in queue."""
     from models import EmailQueue, Consultant, RecruiterConsultant
 
+    # light: the list page polls this, so read only the start of each email
+    # from the database; GET /email-queue/{id} returns the full text.
+    if light:
+        from sqlalchemy.orm import defer
+        query = select(
+            EmailQueue, Consultant, User,
+            func.substr(EmailQueue.content, 1, CONTENT_PREVIEW_CHARS),
+            func.length(EmailQueue.content) > CONTENT_PREVIEW_CHARS,
+        ).options(defer(EmailQueue.content))
+    else:
+        query = select(EmailQueue, Consultant, User)
     query = (
-        select(EmailQueue, Consultant, User)
+        query
         .outerjoin(Consultant, Consultant.id == EmailQueue.consultant_id)
         .outerjoin(User, User.id == EmailQueue.sent_by_user_id)
     )
@@ -693,7 +708,10 @@ async def list_email_queue(
                 "to_email": item.to_email,
                 "cc_email": item.cc_email,
                 "subject": item.subject,
-                "content": item.content,
+                **(
+                    {"content": None, "content_preview": extra[0], "content_truncated": bool(extra[1])}
+                    if light else {"content": item.content}
+                ),
                 "attachments": item.attachments,
                 "status": item.status,
                 "status_message": item.status_text,
@@ -703,7 +721,7 @@ async def list_email_queue(
                 "created_at": item.created_at.isoformat() if item.created_at else None,
                 "updated_at": item.updated_at.isoformat() if item.updated_at else None,
             }
-            for item, cons, sender in rows
+            for item, cons, sender, *extra in rows
         ],
         "total": total,
         "page": page,

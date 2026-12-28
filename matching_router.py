@@ -6,6 +6,7 @@ import os
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, and_, exists, text, case, cast, literal, Text, BigInteger, any_, bindparam
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -831,6 +832,16 @@ async def reject_match(
     return {"success": True, "message": "Match rejected successfully"}
 
 
+async def _restore_one(db: AsyncSession, match_id: int, current_user: User) -> None:
+    """REJECTED -> MATCHING for one match. Does not commit."""
+    match = await _load_match_for_action(db, match_id, current_user)
+
+    if match.status != "REJECTED":
+        raise HTTPException(status_code=400, detail="Only rejected rows can be restored")
+
+    match.status = "MATCHING"
+
+
 @router.patch("/{match_id}/restore")
 async def restore_match(
     match_id: int,
@@ -838,11 +849,33 @@ async def restore_match(
     current_user: User = Depends(get_current_user)
 ):
     """Undo a reject: move a REJECTED match back to MATCHING."""
-    match = await _load_match_for_action(db, match_id, current_user)
-
-    if match.status != "REJECTED":
-        raise HTTPException(status_code=400, detail="Only rejected rows can be restored")
-
-    match.status = "MATCHING"
+    await _restore_one(db, match_id, current_user)
     await db.commit()
     return {"success": True, "message": "Match restored successfully"}
+
+
+class BulkRestoreRequest(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=500)
+
+
+@router.post("/restore-bulk")
+async def restore_matches_bulk(
+    body: BulkRestoreRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Restore many rejected matches in one request ("Restore all").
+
+    Each row follows the single-row rules above; a row that can't be restored
+    is reported in `failed` and does not stop the others.
+    """
+    ok_ids: list[int] = []
+    failed: list[dict] = []
+    for match_id in dict.fromkeys(body.ids):
+        try:
+            await _restore_one(db, match_id, current_user)
+            ok_ids.append(match_id)
+        except HTTPException as exc:
+            failed.append({"id": match_id, "detail": exc.detail})
+    await db.commit()
+    return {"ok_ids": ok_ids, "failed": failed}

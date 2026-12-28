@@ -50,7 +50,7 @@ async def get_own_profile_version(
 ):
     _require_role(current_user, "CONSULTANT")
     # PERF: one narrow query instead of loading the full Consultant row
-    # (incl. large text columns) + 2 more queries on every 3s poll.
+    # (incl. large text columns) + 2 more queries on every version poll.
     version = await _profile_version_fast(db, Consultant.user_id == current_user.id)
     if version is None:
         raise HTTPException(status_code=404, detail="Consultant profile not found for this user")
@@ -290,6 +290,12 @@ async def list_consultants(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     status: Optional[str] = Query(None),
+    search: Optional[str] = Query(None, description="Consultant name OR any skill"),
+    name_search: Optional[str] = Query(None),
+    skill_search: Optional[str] = Query(None),
+    gmail_status: Optional[str] = Query(None, description="connected | not_connected"),
+    completeness: Optional[str] = Query(None, description="Comma-separated: complete (70+), partial (50-69), low (<50)"),
+    completeness_min: Optional[int] = Query(None),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -327,26 +333,80 @@ async def list_consultants(
             ),
         )
 
-    page_rows = (
-        await db.execute(
+    # Roster filters. autoescape: "%" and "_" typed by the user are plain text.
+    filters_before = query
+    if search and search.strip():
+        term = search.strip().lower()
+        query = query.where(or_(
+            func.lower(Consultant.full_name).contains(term, autoescape=True),
+            func.lower(Consultant.primary_skills).contains(term, autoescape=True),
+        ))
+    if name_search and name_search.strip():
+        query = query.where(func.lower(Consultant.full_name).contains(name_search.strip().lower(), autoescape=True))
+    if skill_search and skill_search.strip():
+        query = query.where(func.lower(Consultant.primary_skills).contains(skill_search.strip().lower(), autoescape=True))
+    if gmail_status:
+        if gmail_status not in ("connected", "not_connected"):
+            raise HTTPException(422, "gmail_status must be connected or not_connected")
+        query = query.where(func.coalesce(Consultant.gmail_connected, False).is_(gmail_status == "connected"))
+    buckets = {b.strip() for b in (completeness or "").split(",") if b.strip()}
+    if not buckets <= {"complete", "partial", "low"}:
+        raise HTTPException(422, "completeness must be complete, partial or low")
+    if buckets or completeness_min is not None:
+        # The percent depends on the summary text inside resume_info, so score
+        # narrow rows with the shared profile_completeness_checks rules.
+        exp_exists = (
+            select(ConsultantExperience.id)
+            .where(ConsultantExperience.consultant_id == Consultant.id)
+            .exists()
+        )
+        score_rows = (await db.execute(query.with_only_columns(
+            Consultant.id,
+            Consultant.primary_skills,
+            Consultant.preferred_employment_types,
+            Consultant.work_authorization,
+            Consultant.current_location,
+            User.resume_info,
+            exp_exists.label("has_experience"),
+            maintain_column_froms=True,
+        ))).all()
+
+        def _keep(row) -> bool:
+            pct = sum(w for _, w, ok in profile_completeness_checks(row, int(row.has_experience), row.resume_info) if ok)
+            if buckets:
+                return ("complete" if pct >= 70 else "partial" if pct >= 50 else "low") in buckets
+            return pct >= completeness_min
+
+        query = query.where(Consultant.id.in_([r.id for r in score_rows if _keep(r)]))
+    is_filtered = query is not filters_before
+
+    def _page_query(page_no: int):
+        return (
             query
             .order_by(func.lower(Consultant.full_name).asc(), Consultant.id.asc())
-            .offset((page - 1) * page_size)
+            .offset((page_no - 1) * page_size)
             .limit(page_size)
         )
-    ).all()
+
+    page_rows = (await db.execute(_page_query(page))).all()
+
+    if page_rows:
+        total = int(page_rows[0][2] or 0)
+    elif page > 1:
+        count_q = query.with_only_columns(func.count(Consultant.id), maintain_column_froms=True).order_by(None)
+        total = int((await db.execute(count_q)).scalar_one() or 0)
+        if is_filtered:
+            # A filter left fewer pages than the one asked for: show the last one.
+            page = max(1, math.ceil(total / page_size))
+            if total:
+                page_rows = (await db.execute(_page_query(page))).all()
+    else:
+        total = 0
 
     rows = [r[0] for r in page_rows]
     user_resume_infos: Dict[int, Dict[str, Any]] = {
         r[0].user_id: (r[1] or {}) for r in page_rows if r[0].user_id is not None
     }
-    if page_rows:
-        total = int(page_rows[0][2] or 0)
-    elif page > 1:
-        count_q = query.with_only_columns(func.count(Consultant.id)).order_by(None)
-        total = int((await db.execute(count_q)).scalar_one() or 0)
-    else:
-        total = 0
 
     exp_counts: Dict[int, int] = {}
     latest_ats_scores: Dict[int, Optional[float]] = {}
@@ -673,4 +733,3 @@ async def activate_consultant(
     await db.commit()
     await db.refresh(consultant)
     return await _consultant_to_profile_response(db, consultant)
-
