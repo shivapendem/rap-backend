@@ -232,7 +232,7 @@ async def confirm_send(
     → builds email → queues in EmailQueue → records PENDING application.
     """
     from permission_service import (
-        assert_requirement_id_visible,
+        assert_can_apply_to,
         resolve_apply_consultant,
         check_duplicate_application,
         get_sales_recruiter_email,
@@ -251,7 +251,7 @@ async def confirm_send(
     try:
         consultant = await resolve_apply_consultant(db, current_user, request.consultant_id)
         cons_id = consultant.id
-        await assert_requirement_id_visible(db, current_user, request.requirement_id)  # SE-9
+        await assert_can_apply_to(db, current_user, request.requirement_id, consultant.id)  # SE-9 + application window
 
         # BUG FIX ("inactive user — restrict application send"): nothing
         # stopped an application from being sent for a consultant marked
@@ -802,6 +802,7 @@ async def download_application_resume(
     filename = f"Resume_{application_id}.pdf"
     local_path = None
     s3_key = None
+    resume = None
 
     if app.generated_resume_id:
         resume_result = await db.execute(select(GeneratedResume).where(GeneratedResume.id == app.generated_resume_id))
@@ -830,6 +831,20 @@ async def download_application_resume(
             local_path = local_candidate
         from email_queue import original_filename_from_ref
         filename = original_filename_from_ref(ref) or filename
+
+    # Resumes are DOCX-only now, so pdf_path above is only set on old rows. Not
+    # used when a sent file is on record: the generated resume may have been
+    # edited since, and must not pass for what was sent.
+    if (
+        local_path is None and s3_key is None and not app.resume_attachment_path
+        and resume and resume.docx_path
+    ):
+        if Path(resume.docx_path).exists():
+            local_path = resume.docx_path
+        else:
+            s3_key = resume.docx_path
+        # GeneratedResume.filename ends in ".pdf" on older rows.
+        filename = f"{Path(resume.filename or filename).stem}.docx"
 
     if local_path is None and s3_key is None:
         raise HTTPException(status_code=404, detail="Resume file could not be retrieved.")

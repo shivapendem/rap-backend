@@ -288,7 +288,10 @@ async def get_resume(
             await db.commit()
             file_body, _ = await asyncio.to_thread(download_file_from_s3, resume.s3_key)
             if file_body:
-                recovered = _extract_text_from_docx(file_body) or _deep_extract_text_from_docx(file_body)
+                recovered = (
+                    await asyncio.to_thread(_extract_text_from_docx, file_body)
+                    or await asyncio.to_thread(_deep_extract_text_from_docx, file_body)
+                )
                 if (recovered or "").strip():
                     resume.data = {"raw_text": recovered}
                     await db.commit()
@@ -650,7 +653,7 @@ async def download_resume_file(
         raise HTTPException(status_code=404, detail="Resume not found")
 
     if not resume.s3_key:
-        raise HTTPException(status_code=400, detail="Resume does not have a generated PDF.")
+        raise HTTPException(status_code=400, detail="Resume does not have a generated file.")
 
     await db.commit()
     body, content_type = await asyncio.to_thread(download_file_from_s3, resume.s3_key)

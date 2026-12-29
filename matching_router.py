@@ -595,9 +595,11 @@ async def get_pending_matches(
         _allowed_priv = {(current_user.email or "").lower().strip()}
     received_by_req = await _received_accounts_for(db, page_req_ids, _modes, _allowed_priv) if admin_accounts else {}
 
+    from permission_service import is_open_for_application
     output = [
         {
             "id": row["id"],
+            "apply_open": is_open_for_application(row["created_at"]),
             "requirement_id": row["requirement_id"],
             "requirement_title": row["requirement_title"],
             "requirement_company": row["requirement_company"],
@@ -719,6 +721,9 @@ async def mark_match_applied(
 
     if match.status not in ("MATCHING", "NOT_ELIGIBLE"):
         raise HTTPException(status_code=400, detail="Only matching or no-longer-eligible rows can be applied")
+
+    from permission_service import assert_open_for_application
+    await assert_open_for_application(db, match.requirement_id, match.consultant_id)
 
     match.status = "APPLIED"
     await db.commit()

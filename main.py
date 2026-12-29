@@ -142,6 +142,8 @@ class MatchedConsultantDetail(BaseModel):
     matching_skills: List[str] = []
     missing_skills: List[str] = []
     applied: bool = False
+    # False once this consultant's time to apply has passed (permission_service).
+    apply_open: bool = True
     # When it was sent (ISO) and who sent it — shown under the Applied pill.
     applied_at: Optional[str] = None
     applied_by: Optional[str] = None
@@ -213,6 +215,8 @@ class RequirementResponse(BaseModel):
     # on this shared endpoint — "did I personally apply" only makes sense
     # for the consultant viewing their own Requirements page.
     already_applied: bool = False
+    # False once the application window has passed (permission_service).
+    apply_open: bool = True
     # Only meaningful when the list was opened with matched_since (from a
     # new-matches notification): True when this requirement got a match since.
     new_match: bool = False
@@ -1586,6 +1590,7 @@ async def get_requirements(
         if filter_consultant_ids:
             matches_q = matches_q.where(RequirementConsultantMatch.consultant_id.in_(filter_consultant_ids))
 
+        from permission_service import is_open_for_application
         matches_by_req: dict[int, list[str]] = {}
         details_by_req: dict[int, list[dict]] = {}
         for req_id, name, m, c in (await db.execute(matches_q)).all():
@@ -1607,6 +1612,7 @@ async def get_requirements(
                 "percent": max(0, min(100, percent)),
                 "matching_skills": have,
                 "missing_skills": lack,
+                "apply_open": is_open_for_application(m.created_at),
             })
         for lst in details_by_req.values():
             lst.sort(key=lambda d: -d["percent"])
@@ -1757,6 +1763,11 @@ async def get_requirements(
             applied_ids |= {row[0] for row in queued_result.all()}
             for r in reqs:
                 r.already_applied = r.id in applied_ids
+
+    from permission_service import open_requirement_ids
+    _open_ids = await open_requirement_ids(db, current_user, reqs, filter_consultant_ids)
+    for r in reqs:
+        r.apply_open = r.id in _open_ids
 
     _live_modes = await load_account_modes(db)  # live Public/Private from gmail_accounts
     return PaginatedRequirements(

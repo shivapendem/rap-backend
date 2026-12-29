@@ -561,6 +561,8 @@ async def get_consultant_applications(
         .limit(page_size)
     )).all()
 
+    from permission_service import open_application_pairs
+    open_pairs = await open_application_pairs(db, [(app.requirement_id, app.consultant_id) for app, *_ in results if app.status == "FAILED"])
     rows = []
     for app, req, resume, sender in results:
         if resume and resume.filename:
@@ -595,6 +597,7 @@ async def get_consultant_applications(
             sent_by_role=sender.role if sender else "CONSULTANT",
             resume_filename=resume_filename,
             error_message=app.error_message if app.status == "FAILED" else None,
+            retry_open=app.status != "FAILED" or (app.requirement_id, app.consultant_id) in open_pairs,
         ))
 
     return PaginatedApplicationHistory(

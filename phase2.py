@@ -118,6 +118,8 @@ class RequirementDetailResponse(BaseModel):
     parse_confidence: Optional[float] = None
     status: str
     received_date: Optional[str] = None
+    # False once the application window has passed (permission_service).
+    apply_open: bool = True
     account_email: Optional[str] = None
     mode: Optional[str] = "public"
 
@@ -258,7 +260,9 @@ async def get_requirement_detail(
     # of parsed_fields instead.
     parsed_fields = requirement.parsed_fields or {}
 
+    from permission_service import open_requirement_ids
     return RequirementDetailResponse(
+        apply_open=bool(await open_requirement_ids(db, current_user, [requirement])),
         id=str(requirement.id),
         raw_email_id=str(requirement.raw_email_id) if requirement.raw_email_id is not None else None,
         role=requirement.role,
@@ -616,12 +620,18 @@ async def reparse_email(
     result = await db.execute(
         text(
             "UPDATE gmail_emails SET status_desc = 'Reparse Requested' "
-            "WHERE id = :id RETURNING id"
+            # Parsed emails lose their text after 14 days (nightly cleanup).
+            "WHERE id = :id AND (body_text IS NOT NULL OR body_html IS NOT NULL) RETURNING id"
         ),
         {"id": email_id},
     )
     if result.first() is None:
         await db.rollback()
+        if (await db.execute(text("SELECT 1 FROM gmail_emails WHERE id = :id"), {"id": email_id})).first():
+            raise HTTPException(
+                status_code=409,
+                detail="This email is older than 14 days and its text is archived, so it can't be reparsed.",
+            )
         raise HTTPException(status_code=404, detail="Email not found")
     await db.commit()
     _GMAIL_COUNT_CACHE.clear()

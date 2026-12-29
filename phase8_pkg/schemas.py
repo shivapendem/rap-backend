@@ -308,6 +308,8 @@ class ApplicationSentRowDTO(BaseModel):
     gmail_message_id: Optional[str] = None
     sent_by_name: Optional[str] = None
     sent_by_role: Optional[str] = None
+    # False once the time to apply has passed: a failed send can't be retried.
+    retry_open: bool = True
     # Real file name of the attached resume (Resume column pill).
     resume_filename: Optional[str] = None
     # BUG FIX: "Applications Sent (7d)" undercounted real sends — the

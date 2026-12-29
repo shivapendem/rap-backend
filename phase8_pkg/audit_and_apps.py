@@ -10,6 +10,7 @@ from typing import Optional, List
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_, or_, text
 from sqlalchemy.future import select as fselect
@@ -279,8 +280,11 @@ async def list_applications(
             return original_filename_from_ref(row.resume_attachment_path)
         return None
 
+    from permission_service import open_application_pairs
+    open_pairs = await open_application_pairs(db, [(r.requirement_id, r.consultant_id) for r in results if r.status == "FAILED"])
     data = [
         ApplicationSentRowDTO(
+            retry_open=row.status != "FAILED" or (row.requirement_id, row.consultant_id) in open_pairs,
             resume_filename=_resume_name(row),
             consultant_email=(_extra.get(row.application_id) or (None, None))[1],
             error_message=((_extra.get(row.application_id) or (None, None))[0] if row.status == "FAILED" else None),
@@ -362,6 +366,8 @@ async def create_application(
     requirement = (await db.execute(select(Requirement).where(Requirement.id == requirement_id_int))).scalars().first()
     if not requirement:
         raise HTTPException(status_code=404, detail=f"Requirement {requirement_id_int} not found.")
+    from permission_service import assert_open_for_application
+    await assert_open_for_application(db, requirement_id_int, consultant_id_int)
     if resume_id_int is not None:
         gen_resume = (await db.execute(select(GeneratedResume).where(GeneratedResume.id == resume_id_int))).scalars().first()
         if not gen_resume:
@@ -376,7 +382,12 @@ async def create_application(
         ats_score_at_send=payload.ats_score,
     )
     db.add(new_app)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        # One application per consultant and requirement (uq_application_cons_req).
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="This consultant already has an application for this requirement.")
     await db.refresh(new_app)
     return ApplicationSentRowDTO(
         id=str(new_app.id),

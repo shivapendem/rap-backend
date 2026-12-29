@@ -315,6 +315,10 @@ async def _check_apply_eligibility(
     if not match:
         return False, "Requirement is not assigned to this consultant"
 
+    from permission_service import application_closed_message, is_open_for_application
+    if not is_open_for_application(match.created_at):
+        return False, application_closed_message(match.created_at)
+
     # Check 2: Not already applied
     if preloaded_has_sent_application is not None:
         already_applied = preloaded_has_sent_application

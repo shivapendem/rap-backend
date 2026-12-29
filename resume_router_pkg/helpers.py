@@ -586,7 +586,8 @@ async def _add_profile_flags(db, rows):
 
 async def _with_applied_flag(db, requirement_id, rows, matched_ids=None):
     """Adds already_applied (SENT application or queued send for THIS
-    requirement + THAT consultant) and matched (consultant is matched to this
+    requirement + THAT consultant), apply_open (their time to apply has not
+    passed) and matched (consultant is matched to this
     requirement) to each consultant row."""
     _m = matched_ids or set()
     for r in rows:
@@ -594,7 +595,8 @@ async def _with_applied_flag(db, requirement_id, rows, matched_ids=None):
     await _add_profile_flags(db, rows)
     if not requirement_id or not rows:
         return rows
-    from models import Application, EmailQueue
+    from models import Application, EmailQueue, Requirement, RequirementConsultantMatch
+    from permission_service import is_open_for_application
     ids = [r["consultant_id"] for r in rows if r.get("consultant_id")]
     applied = set()
     if ids:
@@ -614,8 +616,18 @@ async def _with_applied_flag(db, requirement_id, rows, matched_ids=None):
             )
         )
         applied |= {x[0] for x in res.all()}
+    matched_at = dict((await db.execute(
+        select(RequirementConsultantMatch.consultant_id, RequirementConsultantMatch.created_at).where(
+            RequirementConsultantMatch.requirement_id == requirement_id,
+            RequirementConsultantMatch.consultant_id.in_(ids),
+        )
+    )).tuples().all())
+    job_dates = (await db.execute(
+        select(Requirement.received_date, Requirement.created_at).where(Requirement.id == requirement_id)
+    )).first() or (None, None)
     for r in rows:
         r["already_applied"] = r.get("consultant_id") in applied
+        r["apply_open"] = is_open_for_application(matched_at.get(r.get("consultant_id")), *job_dates)
     return rows
 
 

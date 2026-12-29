@@ -18,6 +18,8 @@ class RequirementDetailResponse(BaseModel):
     job_description: Optional[str] = None
     status: str
     received_date: Optional[str] = None
+    # False once the application window has passed (permission_service).
+    apply_open: bool = True
     parse_confidence: Optional[float] = None
     skills: Optional[List[str]] = None
     # gmail_emails.id of the vendor email this requirement was parsed from
@@ -131,6 +133,8 @@ class ApplicationHistoryRow(BaseModel):
     resume_filename: Optional[str] = None
     # Why a FAILED send was not delivered (shown under the Failed badge).
     error_message: Optional[str] = None
+    # False once the time to apply has passed: a failed send can't be retried.
+    retry_open: bool = True
 
 
 class PaginatedApplicationHistory(BaseModel):
@@ -165,6 +169,8 @@ class RecruiterApplicationRow(BaseModel):
     # Shown in the tracker row and its email popup.
     consultant_email: Optional[str] = None
     error_message: Optional[str] = None
+    # False once the time to apply has passed: a failed send can't be retried.
+    retry_open: bool = True
 
 
 class PaginatedRecruiterApplications(BaseModel):
