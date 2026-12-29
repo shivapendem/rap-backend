@@ -86,7 +86,7 @@ async def upload_resume(
         raise HTTPException(400, "File does not appear to be a valid DOCX (Word) document.")
     try:
         from docx import Document
-        Document(io.BytesIO(file_bytes))
+        await asyncio.to_thread(Document, io.BytesIO(file_bytes))
     except Exception:
         raise HTTPException(400, "File does not appear to be a valid DOCX (Word) document.")
 
@@ -102,7 +102,7 @@ async def upload_resume(
     )
 
     # Extract text (best-effort — never fail the upload)
-    extracted_text = _extract_resume_text(file_bytes, content_type)
+    extracted_text = await asyncio.to_thread(_extract_resume_text, file_bytes, content_type)
 
     # Detect and merge skills
     detected = _detect_skills(extracted_text)

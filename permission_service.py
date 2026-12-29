@@ -4,11 +4,118 @@
 # Validates who can apply for which consultant/requirement
 # ---------------------------------------------------------------------------
 
+import os
+from datetime import datetime, timedelta, timezone
+
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from email_template import extract_extension_digits, extract_extension_base
+
+
+def _read_application_window_days() -> int:
+    try:
+        days = int(os.getenv("APPLICATION_WINDOW_DAYS", "2"))
+    except ValueError:
+        return 2
+    return days if days > 0 else 2
+
+
+# A consultant can apply to a job for this many days after being matched to it
+# (2 = 48 hours).
+APPLICATION_WINDOW_DAYS = _read_application_window_days()
+
+
+def is_open_for_application(matched_at, received_date=None, created_at=None) -> bool:
+    """The one rule for how long an application is allowed, for every role.
+    Counted from when the consultant was first matched to the job. A consultant
+    who was never matched has no such date, so the job's received date is used."""
+    start = matched_at or received_date or created_at
+    if start is None:
+        return True
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - start <= timedelta(days=APPLICATION_WINDOW_DAYS)
+
+
+def application_closed_message(matched_at) -> str:
+    days = f"{APPLICATION_WINDOW_DAYS} day{'' if APPLICATION_WINDOW_DAYS == 1 else 's'}"
+    since = "being matched to it" if matched_at else "receiving it when the consultant isn't matched to it"
+    return f"Applications for this job are closed. You can only apply within {days} of {since}."
+
+
+async def assert_open_for_application(db: AsyncSession, requirement_id, consultant_id) -> None:
+    """409 when this consultant's time to apply to this requirement has passed.
+    No requirement (or it was deleted) -> nothing to check."""
+    if not requirement_id:
+        return
+    from models import Requirement, RequirementConsultantMatch as Match
+    row = (await db.execute(
+        select(Match.created_at.label("matched_at"), Requirement.received_date, Requirement.created_at)
+        .select_from(Requirement)
+        .outerjoin(Match, (Match.requirement_id == Requirement.id) & (Match.consultant_id == consultant_id))
+        .where(Requirement.id == requirement_id)
+    )).first()
+    if row is not None and not is_open_for_application(*row):
+        raise HTTPException(status_code=409, detail=application_closed_message(row.matched_at))
+
+
+async def open_application_pairs(db: AsyncSession, pairs) -> set:
+    """Which (requirement_id, consultant_id) pairs may still be applied to, for
+    the Retry buttons. No requirement (or it was deleted) -> no limit."""
+    from models import Requirement, RequirementConsultantMatch as Match
+    pairs = set(pairs)
+    requirement_ids = {r for r, _ in pairs if r}
+    if not requirement_ids:
+        return pairs
+    dates = {
+        r.id: (r.received_date, r.created_at) for r in (await db.execute(
+            select(Requirement.id, Requirement.received_date, Requirement.created_at)
+            .where(Requirement.id.in_(requirement_ids))
+        )).all()
+    }
+    matched_at = {
+        (m.requirement_id, m.consultant_id): m.created_at for m in (await db.execute(
+            select(Match.requirement_id, Match.consultant_id, Match.created_at).where(
+                Match.requirement_id.in_(requirement_ids),
+                Match.consultant_id.in_({c for _, c in pairs if c}),
+            )
+        )).all()
+    }
+    return {
+        p for p in pairs
+        if p[0] not in dates or is_open_for_application(matched_at.get(p), *dates[p[0]])
+    }
+
+
+async def open_requirement_ids(db: AsyncSession, current_user, requirements, consultant_ids=None) -> set:
+    """Which of these requirements the caller can still apply to, for the Apply
+    buttons. A consultant: their own match. Admin / recruiter: open while at least
+    one consultant (of consultant_ids, when given) can still be applied for."""
+    from sqlalchemy import func
+    from models import Consultant, RequirementConsultantMatch as Match
+    if not requirements:
+        return set()
+    query = (
+        select(Match.requirement_id, func.max(Match.created_at))
+        .where(Match.requirement_id.in_([r.id for r in requirements]))
+        .group_by(Match.requirement_id)
+    )
+    own = current_user.role == "CONSULTANT"
+    if own:
+        query = query.join(Consultant, Consultant.id == Match.consultant_id).where(Consultant.user_id == current_user.id)
+    else:
+        query = query.where(Match.status != "APPLIED")
+        if consultant_ids:
+            query = query.where(Match.consultant_id.in_(consultant_ids))
+    latest = dict((await db.execute(query)).tuples().all())
+    return {
+        r.id for r in requirements
+        if is_open_for_application(latest.get(r.id), r.received_date, r.created_at)
+        # Someone not matched yet can still be applied for while the job is new.
+        or (not own and is_open_for_application(None, r.received_date, r.created_at))
+    }
 
 
 async def resolve_apply_consultant(
@@ -138,8 +245,10 @@ async def assert_requirement_visible(db: AsyncSession, current_user, requirement
         raise HTTPException(status_code=403, detail="Not authorized to use this private requirement.")
 
 
-async def assert_requirement_id_visible(db: AsyncSession, current_user, requirement_id) -> None:
-    """Same check by id. No requirement on the email -> nothing to check."""
+async def assert_can_apply_to(db: AsyncSession, current_user, requirement_id, consultant_id) -> None:
+    """Before sending an application: the requirement must be visible to the
+    caller and still open for this consultant. No requirement on the email ->
+    nothing to check."""
     if not requirement_id:
         return
     from models import Requirement
@@ -149,6 +258,7 @@ async def assert_requirement_id_visible(db: AsyncSession, current_user, requirem
     if requirement is None:
         raise HTTPException(status_code=404, detail="Requirement not found.")
     await assert_requirement_visible(db, current_user, requirement)
+    await assert_open_for_application(db, requirement_id, consultant_id)
 
 
 async def check_duplicate_application(

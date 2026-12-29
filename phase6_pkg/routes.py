@@ -285,7 +285,7 @@ class UpdateGeneratedResumeRequest(BaseModel):
 
 @router.put(
     "/api/consultant/requirements/{requirement_id}/resume/content",
-    summary="Save edits to a tailored resume and regenerate its PDF/DOCX",
+    summary="Save edits to a tailored resume and regenerate its DOCX",
 )
 async def update_resume_content(
     requirement_id: int,
@@ -296,11 +296,10 @@ async def update_resume_content(
     """
     NEW: the dashboard previously had no way to edit a tailored resume at
     all — this saves the edited content AND regenerates the actual
-    downloadable files, so the PDF/DOCX a consultant downloads always
+    downloadable files, so the DOCX a consultant downloads always
     matches what they last edited. Re-scores ATS against the same
     requirement/match so the score stays meaningful after edits, using
-    the same pipeline as initial generation (_generate_docx,
-    _convert_to_pdf, upload_file_to_s3).
+    the same pipeline as initial generation (_generate_docx_to_s3).
     """
     _require_role(current_user, "CONSULTANT")
     consultant = await _get_consultant_for_user(db, current_user)

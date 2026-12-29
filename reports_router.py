@@ -626,6 +626,8 @@ class AttentionFailed(BaseModel):
     vendor: Optional[str] = None
     error: Optional[str] = None
     failed_at: Optional[datetime.datetime] = None
+    # False once the time to apply has passed: a failed send can't be retried.
+    retry_open: bool = True
 
 
 class AttentionGmail(BaseModel):
@@ -671,7 +673,7 @@ async def get_needs_attention(
         ), {"rid": rid})).scalar_one() or 0
         if out.failed_total:
             rows = (await db.execute(text("""
-                SELECT a.id, a.consultant_id, c.full_name, r.role, r.vendor,
+                SELECT a.id, a.consultant_id, a.requirement_id, c.full_name, r.role, r.vendor,
                        a.vendor_email, r.vendor_email AS req_vendor_email,
                        a.error_message, a.updated_at
                 FROM applications a
@@ -681,12 +683,15 @@ async def get_needs_attention(
                 ORDER BY a.updated_at DESC NULLS LAST
                 LIMIT 20
             """), {"rid": rid})).all()
+            from permission_service import open_application_pairs
+            open_pairs = await open_application_pairs(db, [(x.requirement_id, x.consultant_id) for x in rows])
             out.failed = [
                 AttentionFailed(
                     application_id=x.id, consultant_id=x.consultant_id,
                     consultant_name=x.full_name or "Consultant", role=x.role,
                     vendor=x.vendor or x.vendor_email or x.req_vendor_email,
                     error=(x.error_message or "")[:160] or None, failed_at=x.updated_at,
+                    retry_open=(x.requirement_id, x.consultant_id) in open_pairs,
                 )
                 for x in rows
             ]

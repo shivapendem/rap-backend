@@ -454,7 +454,9 @@ async def get_requirement_detail(
             if req_account_email not in rec_emails:
                 raise HTTPException(status_code=403, detail="Private requirement is not accessible")
 
+    from permission_service import open_requirement_ids
     return RequirementDetailResponse(
+        apply_open=bool(await open_requirement_ids(db, current_user, [req])),
         id=str(req.id),
         role=req.role,
         vendor=req.vendor,
@@ -652,6 +654,8 @@ async def get_recruiter_applications(
         .offset((page - 1) * page_size).limit(page_size)
     )).all()
 
+    from permission_service import open_application_pairs
+    open_pairs = await open_application_pairs(db, [(app.requirement_id, app.consultant_id) for app, *_ in results if app.status == "FAILED"])
     data = [
         RecruiterApplicationRow(
             application_id=str(app.id),
@@ -671,6 +675,7 @@ async def get_recruiter_applications(
             sent_by_role=sender.role if sender else "CONSULTANT",
             consultant_email=cons.email,
             error_message=app.error_message if app.status == "FAILED" else None,
+            retry_open=app.status != "FAILED" or (app.requirement_id, app.consultant_id) in open_pairs,
         )
         for app, req, cons, sender in results
     ]

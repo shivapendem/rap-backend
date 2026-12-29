@@ -196,7 +196,7 @@ async def _queue_depth(db: AsyncSession):
         # cron_resume_ai.py: AI resume tailoring (GPT-6 Luna)
         "resume_ai": await _safe_count(
             db, "resume_ai",
-            "SELECT COUNT(*) FROM resumes WHERE status IN ('ai_queued', 'ai_running')"),
+            "SELECT COUNT(*) FROM resumes WHERE status IN ('ai_queued', 'ai_running') AND deleted_at IS NULL"),
     }
     known = [v for v in breakdown.values() if v is not None]
     total = sum(known) if known else None

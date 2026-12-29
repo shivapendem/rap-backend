@@ -322,53 +322,70 @@ async def errors_grouped(
                           total_errors=int(total_errors), approximate=approximate)
 
 
-async def _requeue_email_for(db: AsyncSession, err) -> bool:
-    """Re-queues a failed item for its pipeline stage when supported:
-    - Email: resets FAILED EmailQueue item back to QUEUED.
-    - Parsing: marks raw gmail_emails row 'Reparse Requested'.
-    - Matching: adds the requirement to rematch_queue (unless CLOSED/REJECTED).
-    Returns True only when a downstream item was actually re-queued.
-    """
-    category = _category_for_stage(err.error_stage)
-    ident = err.source_id
+def _numeric_id(value) -> Optional[int]:
+    value = str(value or "").strip()
+    return int(value) if value.isdigit() else None
 
-    if category == "Email":
+
+async def _requeue_email_for(db: AsyncSession, err) -> bool:
+    """Re-queues the failed item when its kind is supported:
+    - email_queue item: FAILED goes back to QUEUED.
+    - inbox email (gmail_emails): marked 'Reparse Requested'.
+    - requirement that failed matching: added to rematch_queue (unless CLOSED/REJECTED).
+    Returns True only when a downstream item was actually re-queued. Raises 409
+    when it is an application whose time to apply has passed.
+
+    source_type says which table source_id belongs to. Never guess it from the
+    stage name: "reparse_email" contains "email", so its inbox email id was
+    used as an email_queue id and could re-send an unrelated application.
+    """
+    source = (err.source_type or "").strip().lower()
+    source_id = _numeric_id(err.source_id)
+
+    if source == "email_queue":
         from models import EmailQueue
-        if not ident or not str(ident).isdigit():
+        if source_id is None:
             return False
         item = (await db.execute(
-            select(EmailQueue).where(EmailQueue.id == int(ident))
+            select(EmailQueue).where(EmailQueue.id == source_id)
         )).scalars().first()
         if not item or item.status != "FAILED":
             return False
+        from permission_service import assert_open_for_application
+        await assert_open_for_application(db, item.requirement_id, item.consultant_id)
         item.status = "QUEUED"
         item.status_text = None
         item.scheduled_at = datetime.now(timezone.utc)
         return True
 
-    if category == "Parsing":
-        email_id = err.raw_email_id
-        if not email_id and (err.source_type or "").lower() in {"gmail_emails", "gmail_email", "raw_email"} and ident and str(ident).isdigit():
-            email_id = int(ident)
-        if not email_id:
+    if source in {"requirement", "requirements"} or _category_for_stage(err.error_stage) == "Matching":
+        # Only a failed match can be redone from the requirement alone.
+        if "match" not in (err.error_stage or "").lower():
             return False
-        res = await db.execute(
-            text("UPDATE gmail_emails SET status_desc = 'Reparse Requested' WHERE id = :eid"),
-            {"eid": int(email_id)},
-        )
-        return bool(res.rowcount)
-
-    if category == "Matching":
-        req_id = err.requirement_id
-        if not req_id and (err.source_type or "").lower() in {"requirements", "requirement"} and ident and str(ident).isdigit():
-            req_id = int(ident)
-        if not req_id:
+        req_id = _numeric_id(err.requirement_id)
+        if req_id is None and source in {"requirement", "requirements"}:
+            req_id = source_id
+        if req_id is None:
             return False
         from matching_router import queue_rematch
         queued = await queue_rematch(
-            db, "id = :rid AND status NOT IN ('CLOSED', 'REJECTED')", {"rid": int(req_id)}
+            db, "id = :rid AND status NOT IN ('CLOSED', 'REJECTED')", {"rid": req_id}
         )
         return bool(queued)
+
+    from_inbox = source in {"gmail_emails", "gmail_email", "raw_email"}
+    if from_inbox or _category_for_stage(err.error_stage) == "Parsing":
+        email_id = _numeric_id(err.raw_email_id)
+        if email_id is None and from_inbox:
+            email_id = source_id
+        if email_id is None:
+            return False
+        res = await db.execute(
+            text("UPDATE gmail_emails SET status_desc = 'Reparse Requested' "
+                 "WHERE id = :eid AND (body_text IS NOT NULL OR body_html IS NOT NULL)"),
+            {"eid": email_id},
+        )
+        return bool(res.rowcount)
 
     return False
 
@@ -462,16 +479,21 @@ async def retry_error(
     if not err:
         raise HTTPException(status_code=404, detail="Error not found")
 
-    requeued = await _requeue_email_for(db, err)
+    closed_message = None
+    try:
+        requeued = await _requeue_email_for(db, err)
+    except HTTPException as exc:
+        # Too late to send this application: nothing left to retry, close the error.
+        requeued, closed_message = False, exc.detail
     err.retry_count = (err.retry_count or 0) + 1
     err.last_retry_at = datetime.now(timezone.utc)
-    if requeued:
+    if requeued or closed_message:
         err.status = "CLOSED"
         err.resolved_at = datetime.now(timezone.utc)
     await db.commit()
     return ErrorActionResultDTO(
         success=True, affected=1, requeued=1 if requeued else 0,
-        message="Item re-queued for processing." if requeued
+        message=closed_message or "Item re-queued for processing." if requeued or closed_message
         else "Attempt recorded. This stage has no automatic re-run, so fix the cause and the next run will pick it up.",
     )
 
@@ -528,10 +550,16 @@ async def bulk_error_action(
 
     now = datetime.now(timezone.utc)
     requeued = 0
+    too_late = 0
     for err in rows:
         if action == "retry":
-            if await _requeue_email_for(db, err):
-                requeued += 1
+            try:
+                done = await _requeue_email_for(db, err)
+                requeued += done
+            except HTTPException:
+                done = True  # too late to send: close the error
+                too_late += 1
+            if done:
                 err.status = "CLOSED"
                 err.resolved_at = now
             err.retry_count = (err.retry_count or 0) + 1
@@ -547,6 +575,8 @@ async def bulk_error_action(
         msg = f"Re-queued {requeued} of {len(rows)} items. The rest have no automatic re-run."
     else:
         msg = f"Recorded a retry on {len(rows)} errors. This stage has no automatic re-run."
+    if too_late:
+        msg += f" Closed {too_late} without sending: the time to apply has passed."
     return ErrorActionResultDTO(success=True, affected=len(rows), requeued=requeued, message=msg)
 
 

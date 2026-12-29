@@ -620,12 +620,12 @@ async def upload_resume(
     # data["raw_text"] gives these resumes something real to edit, via a
     # plain-text editor instead of the structured one — see GET/PUT
     # /{id}/text below.
-    extracted_text = _extract_text_from_docx(file_bytes)
+    extracted_text = await asyncio.to_thread(_extract_text_from_docx, file_bytes)
     if not (extracted_text or "").strip():
         # Text boxes / headers / content controls -- see
         # _deep_extract_text_from_docx. Only runs when the normal extractor
         # found nothing, so it can't change any resume that worked before.
-        extracted_text = _deep_extract_text_from_docx(file_bytes)
+        extracted_text = await asyncio.to_thread(_deep_extract_text_from_docx, file_bytes)
 
     new_resume = Resume(
         user_id=owner_id,

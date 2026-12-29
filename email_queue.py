@@ -339,9 +339,10 @@ async def create_email_queue(
             raise HTTPException(status_code=400, detail="Consultant profile not found.")
         consultant_id = consultant.id
 
-    # SE-9: a private requirement can only be used by those who may see it.
-    from permission_service import assert_requirement_id_visible
-    await assert_requirement_id_visible(db, current_user, body.requirement_id)
+    # SE-9: a private requirement can only be used by those who may see it,
+    # and only while this consultant can still apply to it.
+    from permission_service import assert_can_apply_to
+    await assert_can_apply_to(db, current_user, body.requirement_id, consultant_id)
 
     # An application can only be sent for a candidate whose profile is 100%
     # complete. Admin/recruiter sends are always on a candidate's behalf; a
@@ -718,6 +719,10 @@ async def list_email_queue(
         .limit(page_size)
     )
     rows = result.all()
+    from permission_service import open_application_pairs
+    open_pairs = await open_application_pairs(db, [
+        (item.requirement_id, item.consultant_id) for item, *_ in rows if item.status == "FAILED"
+    ])
     return {
         "data": [
             {
@@ -738,6 +743,8 @@ async def list_email_queue(
                 "attachments": item.attachments,
                 "status": item.status,
                 "status_message": item.status_text,
+                # False once the time to apply has passed: a failed send can't be retried.
+                "retry_open": item.status != "FAILED" or (item.requirement_id, item.consultant_id) in open_pairs,
                 "sent_by_name": sender.full_name if sender else None,
                 "sent_by_role": sender.role if sender else None,
                 "scheduled_at": item.scheduled_at.isoformat() if item.scheduled_at else None,
@@ -1061,9 +1068,10 @@ async def send_email_now(
             raise HTTPException(status_code=400, detail="Consultant profile not found.")
         consultant_id = consultant.id
 
-    # SE-9: a private requirement can only be used by those who may see it.
-    from permission_service import assert_requirement_id_visible
-    await assert_requirement_id_visible(db, current_user, body.requirement_id)
+    # SE-9: a private requirement can only be used by those who may see it,
+    # and only while this consultant can still apply to it.
+    from permission_service import assert_can_apply_to
+    await assert_can_apply_to(db, current_user, body.requirement_id, consultant_id)
 
     # BUG FIX (the actual thing blocking sends): once a consultant is
     # resolved, THEIR email used to be the ONLY accepted from_email — full
@@ -1703,6 +1711,11 @@ async def update_email_queue_status(
             detail="Consultants cannot set an email to SENT or FAILED; status is set automatically when the email is sent.",
         )
 
+    # Putting a failed email back in the queue is a retry (same rule as below).
+    if body.status == "QUEUED" and item.status == "FAILED":
+        from permission_service import assert_open_for_application
+        await assert_open_for_application(db, item.requirement_id, item.consultant_id)
+
     item.status = body.status
     await db.commit()
     return {"success": True, "id": str(item.id), "status": item.status}
@@ -1720,6 +1733,10 @@ async def requeue_failed_queue_item(db: AsyncSession, item, app=None) -> None:
     `app` may be passed when the caller already loaded the application.
     """
     from models import Application, RequirementConsultantMatch
+    from permission_service import assert_open_for_application
+
+    # A retry sends the application now, so it must still be allowed.
+    await assert_open_for_application(db, item.requirement_id, item.consultant_id)
 
     item.status = "QUEUED"
     item.status_text = None
