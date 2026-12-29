@@ -887,7 +887,7 @@ async def get_gmail_email_status_counts(
             FROM (
                 SELECT ge.status_desc,
                        (ge.status_desc IS NULL OR ge.status_desc = 'Pending') AS is_open,
-                       (COALESCE(ge.processed, false) = true
+                       ((ge.status_desc IS NULL AND COALESCE(ge.processed, false) = true)
                         OR EXISTS (SELECT 1 FROM requirements r WHERE r.raw_email_id = ge.id)) AS is_done
                 FROM gmail_emails ge
                 {where_sql}
@@ -959,10 +959,12 @@ async def get_gmail_emails(
         where_clauses.append("processed = :processed")
         params["processed"] = processed
     if status_list:
-        # Mirrors the page's emailStatusLabel(): a Pending/NULL row whose
-        # email is already processed or has a Requirement displays as Parsed.
+        # Mirrors the page's emailStatusLabel(): a Pending/NULL row that has a
+        # Requirement displays as Parsed. `processed` alone does not count for a
+        # 'Pending' row: the classifier sets it before the parser has read the mail.
+        # Only old rows with no status at all still rely on it.
         _done = (
-            "(COALESCE(ge.processed, false) = true"
+            "((ge.status_desc IS NULL AND COALESCE(ge.processed, false) = true)"
             " OR EXISTS (SELECT 1 FROM requirements r WHERE r.raw_email_id = ge.id))"
         )
         _open = "(ge.status_desc IS NULL OR ge.status_desc = 'Pending')"

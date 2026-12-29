@@ -282,8 +282,9 @@ async def email_intake_chart(
     # weekend mail landed on Monday's bar). Now: same date column, same
     # day boundaries (app timezone), same status rule as
     # phase2's gmail status counts:
-    #   Parsed  = 'Parsed', or Pending/blank that already has a requirement / processed
-    #   Pending = Pending/blank with no requirement yet and not processed
+    #   Parsed  = 'Parsed', or Pending/blank that already has a requirement, or
+    #             blank (old rows) and processed
+    #   Pending = everything else that is Pending/blank (waiting for the parser)
     #   Parsed - NR / Parsed - Dup / Failed = their status as-is
     res = await db.execute(
         text("""
@@ -299,7 +300,7 @@ async def email_intake_chart(
                     to_char(ge.date AT TIME ZONE :app_tz, 'YYYY-MM-DD') AS day_key,
                     ge.status_desc,
                     (ge.status_desc IS NULL OR ge.status_desc = 'Pending') AS is_open,
-                    (COALESCE(ge.processed, false) = true
+                    ((ge.status_desc IS NULL AND COALESCE(ge.processed, false) = true)
                      OR EXISTS (SELECT 1 FROM requirements r WHERE r.raw_email_id = ge.id)) AS is_done
                 FROM gmail_emails ge
                 WHERE ge.date >= :start AND ge.date < :end
