@@ -321,7 +321,9 @@ async def lifespan(app: FastAPI):
                 SET gmail_connected = CASE
                     WHEN id IN (SELECT consultant_id FROM consultant_email_tokens WHERE is_active = TRUE) THEN TRUE
                     ELSE FALSE
-                END;
+                END
+                WHERE gmail_connected IS NULL OR gmail_connected <>
+                    (id IN (SELECT consultant_id FROM consultant_email_tokens WHERE is_active = TRUE));
             """))
             await session.commit()
             print("Successfully synchronized gmail_connected state with active tokens.")

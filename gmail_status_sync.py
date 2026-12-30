@@ -24,6 +24,7 @@
 # SQLite dev or a DB user without permission to create triggers.
 # ---------------------------------------------------------------------------
 
+import hashlib
 import os
 from datetime import datetime, timedelta, timezone
 
@@ -47,10 +48,19 @@ async def ensure_gmail_token_schema(engine) -> None:
     try:
         async with engine.begin() as conn:
             if engine.dialect.name == "postgresql":
-                await conn.execute(text(
-                    "ALTER TABLE consultant_email_tokens "
-                    "ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE"
-                ))
+                # CR-5: ALTER TABLE locks the table even when there is nothing
+                # to add, so look first.
+                have = (await conn.execute(text(
+                    "SELECT 1 FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() "
+                    "AND table_name = 'consultant_email_tokens' AND column_name = 'is_active'"
+                ))).first()
+                if have is None:
+                    await conn.execute(text("SET LOCAL lock_timeout = '10s'"))
+                    await conn.execute(text(
+                        "ALTER TABLE consultant_email_tokens "
+                        "ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE"
+                    ))
             else:
                 cols = (await conn.execute(text("PRAGMA table_info(consultant_email_tokens)"))).fetchall()
                 if cols and "is_active" not in {c[1] for c in cols}:
@@ -75,10 +85,13 @@ async def pause_tokens_of_inactive_consultants(engine) -> None:
                     WHERE c.status = 'INACTIVE' OR u.is_authorized = FALSE
                 )
             """))
+            # CR-5: only the rows whose flag is wrong, not every consultant.
             await conn.execute(text("""
                 UPDATE consultants SET gmail_connected = CASE
                     WHEN id IN (SELECT consultant_id FROM consultant_email_tokens WHERE is_active = TRUE)
                     THEN TRUE ELSE FALSE END
+                WHERE gmail_connected IS NULL OR gmail_connected <>
+                    (id IN (SELECT consultant_id FROM consultant_email_tokens WHERE is_active = TRUE))
             """))
     except Exception as exc:
         print(f"[gmail-sync] Could not pause tokens of inactive consultants: {exc!r}")
@@ -222,7 +235,11 @@ _ADVISORY_LOCK_KEY = 815_204_771
 
 
 async def install_gmail_connected_trigger(engine) -> None:
-    """Idempotently (re)create all Gmail-status triggers. PostgreSQL only; never raises."""
+    """Install the Gmail-status triggers. PostgreSQL only; never raises.
+
+    CR-5: DROP/CREATE TRIGGER locks users and consultants, so a trigger is only
+    (re)created when it is missing, disabled or its definition changed. The
+    definition it was created from is remembered in the trigger's comment."""
     if engine.dialect.name != "postgresql":
         print("[gmail-sync] Non-PostgreSQL database — skipping triggers (ORM listeners still active).")
         return
@@ -233,10 +250,28 @@ async def install_gmail_connected_trigger(engine) -> None:
             for fn_sql in (_FN_SYNC_FLAG, _FN_PAUSE_ON_CONSULTANT_INACTIVE, _FN_PAUSE_ON_USER_DEAUTHORIZED,
                        _FN_NOTIFY_RECRUITERS_ON_DISCONNECT, _FN_CLEAR_DISCONNECT_NOTICES):
                 await conn.execute(text(fn_sql))
+            current = {
+                (r[0], r[1]): r[2] for r in (await conn.execute(text(
+                    "SELECT t.tgname, c.relname, obj_description(t.oid, 'pg_trigger') "
+                    "FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = current_schema() AND t.tgenabled = 'O'"
+                ))).all()
+            }
+            changed = 0
             for name, table, body in _TRIGGERS:
+                mark = "rap-" + hashlib.md5(body.encode("utf-8")).hexdigest()
+                if current.get((name, table)) == mark:
+                    continue
+                if not changed:
+                    # Give up rather than make everyone queue behind us; the
+                    # next start tries again.
+                    await conn.execute(text("SET LOCAL lock_timeout = '10s'"))
                 await conn.execute(text(f"DROP TRIGGER IF EXISTS {name} ON {table}"))
                 await conn.execute(text(f"CREATE TRIGGER {name} {body}"))
-        print("[gmail-sync] Gmail status triggers installed.")
+                await conn.execute(text(f"COMMENT ON TRIGGER {name} ON {table} IS '{mark}'"))
+                changed += 1
+        print(f"[gmail-sync] Gmail status triggers ready ({changed} (re)created).")
     except Exception as exc:
         print(f"[gmail-sync] Could not install Gmail status triggers: {exc!r}")
 
