@@ -600,13 +600,9 @@ def _pct(score) -> int:
         return 0
 
 
-async def build_match_cards(db, user, match_rows) -> list[dict]:
-    """Collapse a user's per-consultant match rows into one card per local
-    day, with title/body/counts recomputed from the matches table. Rows whose
-    matches are gone (consultant removed from the recruiter, matches no longer
-    active) produce no card."""
-    if not match_rows:
-        return []
+async def _match_scope(db, user, match_rows):
+    """(days, visibility clauses) for a user's match rows. Shared by the card
+    list and the badge count, so the two can never disagree."""
     role = (user.role or "").upper()
 
     roster = None
@@ -660,29 +656,45 @@ async def build_match_cards(db, user, match_rows) -> list[dict]:
         all_cids.add(n.consultant_id)
 
     if not days or not all_cids:
-        return []
+        return {}, []
 
-    min_start = min(days.keys())
-    max_end = max(g["end"] for g in days.values())
-
-    where_matches = [
-        RequirementConsultantMatch.consultant_id.in_(sorted(all_cids)),
-        RequirementConsultantMatch.status.in_(("MATCHING", "APPLIED")),
-        RequirementConsultantMatch.created_at >= min_start,
-        RequirementConsultantMatch.created_at < max_end,
-    ]
+    # Which matches this user may see (no consultant / date filter here).
+    visible = [RequirementConsultantMatch.status.in_(("MATCHING", "APPLIED"))]
     if role == "RECRUITER":
         user_email = (user.email or "").lower().strip()
-        where_matches.append(
+        visible.append(
             public_or_own_clause(Requirement.mode, Requirement.account_email, _modes, user_email)
         )
     elif role == "CONSULTANT":
         if allowed_recruiter_emails:
-            where_matches.append(
+            visible.append(
                 public_or_own_clause(Requirement.mode, Requirement.account_email, _modes, allowed_recruiter_emails)
             )
         else:
-            where_matches.append(public_clause(Requirement.mode, Requirement.account_email, _modes))
+            visible.append(public_clause(Requirement.mode, Requirement.account_email, _modes))
+    return days, visible
+
+
+async def build_match_cards(db, user, match_rows) -> list[dict]:
+    """Collapse a user's per-consultant match rows into one card per local
+    day, with title/body/counts recomputed from the matches table. Rows whose
+    matches are gone (consultant removed from the recruiter, matches no longer
+    active) produce no card."""
+    if not match_rows:
+        return []
+    role = (user.role or "").upper()
+    days, visible = await _match_scope(db, user, match_rows)
+    if not days:
+        return []
+
+    where_matches = [
+        RequirementConsultantMatch.consultant_id.in_(
+            sorted({n.consultant_id for g in days.values() for n in g["rows"]})
+        ),
+        RequirementConsultantMatch.created_at >= min(days),
+        RequirementConsultantMatch.created_at < max(g["end"] for g in days.values()),
+        *visible,
+    ]
 
     q = (
         select(
@@ -765,6 +777,31 @@ async def build_match_cards(db, user, match_rows) -> list[dict]:
     return cards
 
 
+async def count_match_cards(db, user, match_rows) -> int:
+    """How many cards build_match_cards() would return, without loading the
+    matches: one query that only asks, for each day, "is there at least one?"."""
+    if not match_rows:
+        return 0
+    days, visible = await _match_scope(db, user, match_rows)
+    if not days:
+        return 0
+    checks = [
+        select(RequirementConsultantMatch.id)
+        .join(Requirement, Requirement.id == RequirementConsultantMatch.requirement_id)
+        .join(Consultant, Consultant.id == RequirementConsultantMatch.consultant_id)
+        .where(
+            RequirementConsultantMatch.consultant_id.in_(sorted({n.consultant_id for n in grp["rows"]})),
+            RequirementConsultantMatch.created_at >= start,
+            RequirementConsultantMatch.created_at < grp["end"],
+            *visible,
+        )
+        .exists()
+        for start, grp in days.items()
+    ]
+    found = (await db.execute(select(*[c.label(f"d{i}") for i, c in enumerate(checks)]))).one()
+    return sum(1 for hit in found if hit)
+
+
 # System / database / worker notices belong to admins only. They are only ever
 # created for admins; this is the read-side safety net so a recruiter or
 # consultant's bell can never show one.
@@ -828,9 +865,9 @@ async def list_for_user(db, user, limit: int = 50) -> list[dict]:
 
 async def count_unread_for_user(db, user):
     """(unread count, fresh 'consultant removed' notice, last activity) for the
-    bell badge. Cheap: one COUNT for ordinary rows, and only the user's UNREAD
-    match rows (usually one day's worth) go through the card builder so the
-    badge always equals what the list shows."""
+    bell badge. Cheap: one COUNT for ordinary rows, and one "does this day have
+    a match" query for the user's UNREAD match rows, using the same visibility
+    rules as the list so the badge always equals what the list shows."""
     await ensure_profile_completeness_notice(db, user)
     plain = (await db.execute(
         select(func.count()).select_from(Notification).where(
@@ -846,7 +883,7 @@ async def count_unread_for_user(db, user):
             Notification.created_at >= datetime.now(timezone.utc) - timedelta(days=_MATCH_WINDOW_DAYS),
         ).limit(_MATCH_ROW_CAP)
     )).scalars().all()
-    cards = await build_match_cards(db, user, match_rows) if match_rows else []
+    card_count = await count_match_cards(db, user, match_rows)
     notice = None
     row = (await db.execute(
         select(Notification.id, Notification.title, Notification.body).where(
@@ -863,7 +900,7 @@ async def count_unread_for_user(db, user):
             Notification.user_id == user.id, Notification.is_read == False, _visible_to(user)
         )
     )).scalar_one_or_none()
-    return int(plain or 0) + len(cards), notice, last_activity
+    return int(plain or 0) + card_count, notice, last_activity
 
 
 async def mark_read(db, user, notification_id: int) -> bool:
