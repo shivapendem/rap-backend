@@ -280,6 +280,14 @@ async def get_consultant_requirements_for_recruiter(
         # screen and Pending Applications for the same consultant.
         RequirementConsultantMatch.status.in_(["MATCHING", "APPLIED", "REJECTED"]),
     ]
+    # Recruiters see public requirements and private ones from their own
+    # mailbox, the same rule as GET /api/recruiter/requirements above.
+    if current_user.role != "ADMIN":
+        from account_mode import load_account_modes, public_or_own_clause
+        filters.append(public_or_own_clause(
+            Requirement.mode, Requirement.account_email,
+            await load_account_modes(db), [current_user.email or ""],
+        ))
     if roleSearch:
         filters.append(Requirement.role.ilike(f"%{roleSearch}%"))
     if search:
