@@ -134,28 +134,23 @@ _PATCH_FIELD_SEQ: _OrderedDict[tuple, int] = _OrderedDict()
 
 
 def _trigger_consultant_rematch(consultant_id: int) -> None:
-    """Queue a background rematch for a consultant after profile fields in
-    _REMATCH_FIELDS change, coalescing rapid consecutive edits."""
+    """Queue a background rematch for a consultant after a save, coalescing
+    rapid consecutive edits. Safe to call after any save: nothing is queued
+    unless something matching reads has changed. Call only after db.commit()."""
     if consultant_id in _rematch_in_progress:
         _rematch_dirty.add(consultant_id)
         return
 
     async def _rematch_in_background(cid: int):
         from database import AsyncSessionLocal
-        from matching_router import queue_rematch, REMATCH_WINDOW_DAYS
+        from matching_router import queue_profile_rematch
         try:
             while True:
                 _rematch_dirty.discard(cid)
                 async with AsyncSessionLocal() as bg_session:
                     # Only this consultant, only recent open requirements.
                     # The cron worker does the scoring.
-                    await queue_rematch(
-                        bg_session,
-                        "status NOT IN ('CLOSED', 'REJECTED') "
-                        "AND COALESCE(received_date, created_at) >= NOW() - make_interval(days => :days)",
-                        {"days": REMATCH_WINDOW_DAYS},
-                        consultant_id=cid,
-                    )
+                    await queue_profile_rematch(bg_session, cid)
                     await bg_session.commit()
                 if cid not in _rematch_dirty:
                     break
@@ -213,6 +208,8 @@ def _trigger_base_resume_sync(consultant_id: int, include_experience: bool = Fal
                         if with_exp:
                             await _sync_experience_into_resume_info(bg_session, c)
                         await bg_session.commit()
+                        if with_exp:  # the resume text can count for matching too
+                            _trigger_consultant_rematch(cid)
                 # DB session is released first so the (slow) DOCX build / S3 upload
                 # doesn't hold a pooled connection.
                 await post_commit_tasks()
@@ -573,6 +570,7 @@ async def _sync_experience_side_effects(db, consultant, background_tasks) -> Non
     """After an experience add/edit/delete is COMMITTED: rebuild the base
     resume + resume_info in the background (the save replies immediately)."""
     _trigger_base_resume_sync(consultant.id, include_experience=True)
+    _trigger_consultant_rematch(consultant.id)
 
 
 def _exp_to_response(e: ConsultantExperience) -> ExperienceResponse:

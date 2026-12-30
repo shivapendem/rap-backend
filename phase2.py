@@ -414,6 +414,62 @@ def _has_visible_text(value: Optional[str]) -> bool:
     return bool(value) and bool(_VISIBLE_CHAR_RE.search(html.unescape(value)))
 
 
+# Links and image markers say nothing, so they don't count as text. The length
+# limit keeps a mail full of unclosed "[image:" markers from taking minutes.
+_LINK_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+_LINK_OR_IMAGE_RE = re.compile(
+    r"https?://\S+|www\.\S+|\[(?:image|cid)[:\s][^\]\n]{0,200}\]", re.IGNORECASE
+)
+# "View this email in your browser", "Your mail app does not support HTML", ...
+# Such a notice uses these words and nothing else; a name, a number or any
+# other word means the text part says something of its own.
+_NOTICE_KEYWORDS = {"browser", "online", "web", "webpage", "html", "viewing"}
+_NOTICE_WORDS = _NOTICE_KEYWORDS | set("""
+    a an and app application are as be can cannot client click contains correctly could display displayed
+    displaying do does doesn don e email enable for format formatted having here how if images in internet into
+    is isn it link looks mail message messages newsletter no not of on open or our page paste please problems
+    program properly read reader reading see seeing show software support supported supports t that the this to
+    trouble unable unsubscribe use using version view viewer viewing want with you your
+""".split())
+_QUOTED_MAIL_RE = re.compile(
+    r"<blockquote\b|gmail_quote|yahoo_quoted|divRplyFwdMsg|appendonsend|moz-cite-prefix|protonmail_quote|"
+    r"OutlookMessageHeader|border-top:\s*solid\s+#(?:E1E1E1|B5C4DF)", re.IGNORECASE
+)
+_SHORT_TEXT_CHARS = 300  # same limit as the cron parser
+
+
+def _letters(value: str) -> int:
+    return sum(ch.isalnum() for ch in _LINK_OR_IMAGE_RE.sub(" ", value))
+
+
+def _html_for_short_text(body_text: str, body_html: str) -> Optional[str]:
+    """The HTML part as plain text when the text part is only a line such as
+    "View in browser", otherwise None.
+
+    BUG FIX ("the popup shows only 'View in browser'"): the parser already reads
+    the HTML of such an email, but the viewer kept showing the text part.
+    """
+    plain = html.unescape(body_text)
+    shown = _letters(plain)
+    if shown >= _SHORT_TEXT_CHARS:
+        return None
+    from_html = html_to_text(body_html)
+    in_html = _letters(from_html)
+    words = set(re.findall(r"\w+", _LINK_OR_IMAGE_RE.sub(" ", plain).lower()))
+    links = _LINK_RE.findall(plain)
+    if in_html > shown and len(links) <= 1 and words & _NOTICE_KEYWORDS and words <= _NOTICE_WORDS:
+        return from_html
+    if in_html < max(shown + 40, shown * 1.5):
+        return None  # the HTML says nothing more
+    # A short message above a quoted older mail stays as the sender wrote it.
+    if _QUOTED_MAIL_RE.search(body_html):
+        return None
+    # Whatever the text part says must still be on screen.
+    if words <= set(re.findall(r"\w+", from_html.lower())) and all(link in from_html for link in links):
+        return from_html
+    return f"{plain.strip()}\n\n{from_html}"
+
+
 def _build_display_body(body_text: Optional[str], body_html: Optional[str]) -> Optional[str]:
     # BUG FIX ("Raw Email Viewer shows a blank email"): a text part holding
     # only spaces/invisible characters, or HTML with no text in it, used to win
@@ -429,7 +485,7 @@ def _build_display_body(body_text: Optional[str], body_html: Optional[str]) -> O
     # actually raw HTML markup (some ingestion paths do this) still gets
     # converted instead of dumped verbatim.
     if body_text and "<html" not in body_text.lower() and "<body" not in body_text.lower():
-        return _tidy_display_text(body_text)
+        return _tidy_display_text((body_html and _html_for_short_text(body_text, body_html)) or body_text)
     if body_text:
         return _tidy_display_text(html_to_text(body_text))
     if body_html:

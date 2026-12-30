@@ -54,6 +54,14 @@ _REMATCH_DDL = (
         started_at  timestamptz NOT NULL DEFAULT now()
     )
     """,
+    # What matching last read for each consultant (see queue_profile_rematch).
+    """
+    CREATE TABLE IF NOT EXISTS consultant_match_fingerprints (
+        consultant_id bigint PRIMARY KEY,
+        fingerprint   text NOT NULL,
+        queued_at     timestamptz NOT NULL DEFAULT now()
+    )
+    """,
 )
 
 
@@ -80,6 +88,57 @@ async def queue_rematch(db, where: str, params: dict, consultant_id: int = 0, ru
         {**params, "rq_consultant": consultant_id, "rq_run": run_id},
     )
     return result.rowcount
+
+
+# Everything about a consultant that matching reads. A field added to the
+# matching rules (rap_python_cron/matching_pkg/service.py) must be added here.
+# The resume text only counts when there is no preferred role to go by.
+_FINGERPRINT_SQL = """
+    SELECT md5(CAST(jsonb_build_array(
+        c.primary_skills, c.work_authorization, c.preferred_employment_types,
+        c.preferred_roles, c.preferred_locations, c.current_location, c.status,
+        CAST(c.total_experience_years AS double precision),
+        CAST(u.resume_info AS jsonb) ->> 'title', u.role, u.is_authorized,
+        CASE WHEN COALESCE(btrim(c.preferred_roles), '') = ''
+             THEN left(c.base_resume_text, 600) END,
+        (SELECT jsonb_agg(jsonb_build_array(
+                    e.role_title, e.start_date, e.end_date, e.is_present, e.work_mode) ORDER BY e.id)
+         FROM consultant_experience e WHERE e.consultant_id = c.id)
+    ) AS text))
+    FROM consultants c LEFT JOIN users u ON u.id = c.user_id
+    WHERE c.id = :cid
+"""
+
+
+async def queue_profile_rematch(db, consultant_id: int) -> int:
+    """Queue one consultant against the recent open requirements, but only if
+    something matching reads differs from the last time this was queued. The
+    fingerprint and the queue rows are saved together by the caller's commit,
+    so a failure leaves both unchanged and the next save tries again."""
+    # One at a time per consultant, so the values are read after any other save.
+    await db.execute(text("SELECT pg_advisory_xact_lock(726004, CAST(:cid AS integer))"), {"cid": consultant_id})
+    fingerprint = (await db.execute(text(_FINGERPRINT_SQL), {"cid": consultant_id})).scalar()
+    if fingerprint is None:
+        return 0  # consultant deleted meanwhile
+    changed = (await db.execute(
+        text("""
+            INSERT INTO consultant_match_fingerprints AS f (consultant_id, fingerprint)
+            VALUES (:cid, :fp)
+            ON CONFLICT (consultant_id) DO UPDATE SET fingerprint = EXCLUDED.fingerprint, queued_at = now()
+            WHERE f.fingerprint <> EXCLUDED.fingerprint
+            RETURNING 1
+        """),
+        {"cid": consultant_id, "fp": fingerprint},
+    )).scalar()
+    if not changed:
+        return 0
+    return await queue_rematch(
+        db,
+        "status NOT IN ('CLOSED', 'REJECTED') "
+        "AND COALESCE(received_date, created_at) >= NOW() - make_interval(days => :days)",
+        {"days": REMATCH_WINDOW_DAYS},
+        consultant_id=consultant_id,
+    )
 
 
 def _safe_float(val):

@@ -25,7 +25,7 @@ from s3_service import upload_file_to_s3, generate_presigned_url, delete_file_fr
 from claude_service import generate_tailored_resume, categorize_skills_with_tier
 from phase8_ai_usage_service import save_openai_rate_limits
 from resume_validation import get_missing_resume_fields, missing_fields_message
-from phase3 import _extract_text_from_docx
+from phase3 import _extract_text_from_docx, _trigger_consultant_rematch
 from contact_format import format_us_phone, normalize_linkedin_url
 from email_queue import is_service_account_email
 from permission_service import RECRUITER_CAN_TARGET_ANY_CONSULTANT
@@ -946,6 +946,7 @@ async def update_base_resume_text(
         docx_bytes = await asyncio.to_thread(_build_docx)
         stored = consultant.base_resume_file_path
         await db.commit()  # BE-5: saves the text and frees the database before the upload
+        _trigger_consultant_rematch(consultant.id)
         if stored and os.path.isfile(stored):
             # Locally stored file — how every current upload is stored (see
             # phase3.py's _save_resume_file). Some records predate the
@@ -1322,6 +1323,7 @@ async def update_base_resume_content(
     # the response below still claimed success. Commit needs to happen
     # unconditionally — whether or not the DOCX step itself succeeded.
     await db.commit()
+    _trigger_consultant_rematch(consultant.id)  # skills and experience may have changed
     return {"success": True, "message": "Base resume content updated successfully"}
 
 

@@ -120,6 +120,7 @@ async def upload_resume(
     # upload.
     consultant.base_resume_content = None
     await db.commit()
+    _trigger_consultant_rematch(consultant.id)  # detected skills were added
 
     if old_file_path and old_file_path != file_path:
         try:
@@ -189,6 +190,7 @@ async def admin_delete_resume(
     consultant.base_resume_text = None
     consultant.base_resume_content = None
     await db.commit()
+    _trigger_consultant_rematch(consultant.id)
 
 
 @router.get(
