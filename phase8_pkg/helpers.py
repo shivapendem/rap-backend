@@ -177,7 +177,7 @@ async def _queue_depth(db: AsyncSession):
         # cron_email_queue.py: outgoing application emails
         "email_send": await _safe_count(
             db, "email_send",
-            "SELECT COUNT(*) FROM email_queue WHERE status IN ('QUEUED', 'PROCESSING')"),
+            "SELECT COUNT(*) FROM email_queue WHERE status IN ('QUEUED', 'PROCESSING', 'SENDING')"),
         # cron_gmail_sync.py -> requirements_sync.py: same selection rule the
         # sync uses (unparsed or auto-retryable failed emails inside the 14-day
         # window, no requirement yet, fewer than 3 recorded failures).

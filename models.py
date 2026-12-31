@@ -787,7 +787,8 @@ class EmailQueue(Base):
     #     CREATE INDEX IF NOT EXISTS ix_email_queue_created_at ON email_queue (created_at);
     created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now(), index=True)
     updated_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
-    VALID_STATUSES = {"QUEUED", "SENT", "FAILED", "PROCESSING"}
+    # PROCESSING = claimed by the worker; SENDING = given to Gmail, result not saved yet.
+    VALID_STATUSES = {"QUEUED", "SENT", "FAILED", "PROCESSING", "SENDING"}
 
     @validates("status")
     def validate_status(self, key, value):

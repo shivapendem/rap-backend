@@ -1041,6 +1041,7 @@ CREATE INDEX IF NOT EXISTS ix_email_queue_status_created ON public.email_queue U
 CREATE INDEX IF NOT EXISTS ix_email_queue_status_created_desc ON public.email_queue USING btree (status, created_at DESC);
 CREATE INDEX IF NOT EXISTS ix_email_queue_status_scheduled ON public.email_queue USING btree (status, scheduled_at) WHERE (status = ANY (ARRAY['QUEUED'::text, 'PROCESSING'::text]));
 CREATE INDEX IF NOT EXISTS ix_email_queue_subject_trgm ON public.email_queue USING gin (subject gin_trgm_ops);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_email_queue_open_application ON public.email_queue USING btree (requirement_id, consultant_id) WHERE ((requirement_id IS NOT NULL) AND (status = ANY (ARRAY['QUEUED'::text, 'PROCESSING'::text, 'SENDING'::text])));
 CREATE INDEX IF NOT EXISTS ix_email_queue_to_email_trgm ON public.email_queue USING gin (to_email gin_trgm_ops);
 CREATE UNIQUE INDEX IF NOT EXISTS ix_emails_gmail_message_id ON public.emails USING btree (gmail_message_id);
 CREATE INDEX IF NOT EXISTS ix_emails_id ON public.emails USING btree (id);

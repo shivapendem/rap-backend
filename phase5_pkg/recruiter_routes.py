@@ -707,7 +707,8 @@ async def _replay_scope(db: AsyncSession, current_user: User) -> Optional[int]:
 
 
 async def _replay_one(
-    db: AsyncSession, application_id: int, current_user: User, own_consultant_id: Optional[int]
+    db: AsyncSession, application_id: int, current_user: User, own_consultant_id: Optional[int],
+    bulk: bool = False,
 ) -> None:
     """Put one FAILED application's email back in the send queue. Does not commit."""
     from models import EmailQueue
@@ -737,7 +738,12 @@ async def _replay_one(
 
     # Same re-queue as the Email Queue's Retry (queue item QUEUED, application
     # QUEUED, match back to APPLIED), so both screens behave identically.
-    from email_queue import requeue_failed_queue_item
+    from email_queue import may_already_be_sent, requeue_failed_queue_item
+    if bulk and may_already_be_sent(item):
+        raise HTTPException(
+            status_code=409,
+            detail="This may already have been sent. Check the Gmail Sent folder, then retry it on its own.",
+        )
     await requeue_failed_queue_item(db, item, app)
 
 
@@ -798,9 +804,10 @@ async def retry_failed_applications_bulk(
     own_consultant_id = await _replay_scope(db, current_user)
     ok_ids: List[int] = []
     failed: List[dict] = []
-    for application_id in dict.fromkeys(body.ids):
+    ids = list(dict.fromkeys(body.ids))
+    for application_id in ids:
         try:
-            await _replay_one(db, application_id, current_user, own_consultant_id)
+            await _replay_one(db, application_id, current_user, own_consultant_id, bulk=len(ids) > 1)
             # The next row must see this queue item as already re-queued.
             await db.flush()
             ok_ids.append(application_id)

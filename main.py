@@ -339,6 +339,10 @@ async def lifespan(app: FastAPI):
     from gmail_status_sync import prepare_gmail_status_sync
     await prepare_gmail_status_sync(engine)
 
+    # One open email per requirement + consultant (see email_queue.py).
+    from email_queue import ensure_open_email_index
+    await ensure_open_email_index(engine)
+
     yield
 
     # Dispose database engine and close all connection pool sockets on shutdown
@@ -1759,7 +1763,7 @@ async def get_requirements(
                 select(EmailQueue.requirement_id).where(
                     EmailQueue.consultant_id == consultant.id,
                     EmailQueue.requirement_id.in_(req_ids),
-                    EmailQueue.status.in_(["QUEUED", "PROCESSING"]),
+                    EmailQueue.status.in_(["QUEUED", "PROCESSING", "SENDING"]),
                 )
             )
             applied_ids |= {row[0] for row in queued_result.all()}

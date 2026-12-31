@@ -238,7 +238,9 @@ async def confirm_send(
         get_sales_recruiter_email,
     )
     from email_template import build_application_email
-    from email_queue import EMAIL_ATTACHMENT_S3_PREFIX, calculate_next_scheduled_at
+    from email_queue import (
+        EMAIL_ATTACHMENT_S3_PREFIX, _assert_not_already_applied, add_open_email, calculate_next_scheduled_at,
+    )
     from models import EmailQueue, RequirementConsultantMatch
     import asyncio
     import io as _io
@@ -390,6 +392,11 @@ async def confirm_send(
                     source_id=request.generated_resume_id,
                 )
 
+        # Checked again here, with a lock: the file calls above ended the
+        # transaction, and a second click may have queued it meanwhile.
+        await _assert_not_already_applied(
+            db, request.requirement_id, consultant.id, consultant.full_name
+        )
         scheduled_at = await calculate_next_scheduled_at(db, from_email)
         queue_item = EmailQueue(
             consultant_id=consultant.id,
@@ -405,7 +412,7 @@ async def confirm_send(
             sent_by_user_id=current_user.id,
             scheduled_at=scheduled_at,
         )
-        db.add(queue_item)
+        await add_open_email(db, queue_item)
 
         existing_app_res = await db.execute(
             select(Application).where(
@@ -489,7 +496,7 @@ async def confirm_send(
                     select(EmailQueue.id).where(
                         EmailQueue.requirement_id == request.requirement_id,
                         EmailQueue.consultant_id == resolved_cons_id,
-                        EmailQueue.status.in_(("QUEUED", "PROCESSING", "SENT")),
+                        EmailQueue.status.in_(("QUEUED", "PROCESSING", "SENDING", "SENT")),
                     ).limit(1)
                 )).scalar_one_or_none()
                 if queued_id is None:

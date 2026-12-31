@@ -327,13 +327,18 @@ def _numeric_id(value) -> Optional[int]:
     return int(value) if value.isdigit() else None
 
 
-async def _requeue_email_for(db: AsyncSession, err) -> bool:
+async def _requeue_email_for(db: AsyncSession, err, bulk: bool = False) -> bool:
     """Re-queues the failed item when its kind is supported:
-    - email_queue item: FAILED goes back to QUEUED.
+    - email_queue item: same re-queue as the Email Queue's Retry (item and
+      application back to QUEUED, match back to APPLIED).
     - inbox email (gmail_emails): marked 'Reparse Requested'.
     - requirement that failed matching: added to rematch_queue (unless CLOSED/REJECTED).
     Returns True only when a downstream item was actually re-queued. Raises 409
-    when it is an application whose time to apply has passed.
+    when it is an application whose time to apply has passed, or one this
+    consultant has already sent (or has waiting) for the same requirement.
+
+    With `bulk`, an email that may already have been sent is left alone: only a
+    deliberate single Retry sends it again.
 
     source_type says which table source_id belongs to. Never guess it from the
     stage name: "reparse_email" contains "email", so its inbox email id was
@@ -351,11 +356,10 @@ async def _requeue_email_for(db: AsyncSession, err) -> bool:
         )).scalars().first()
         if not item or item.status != "FAILED":
             return False
-        from permission_service import assert_open_for_application
-        await assert_open_for_application(db, item.requirement_id, item.consultant_id)
-        item.status = "QUEUED"
-        item.status_text = None
-        item.scheduled_at = datetime.now(timezone.utc)
+        from email_queue import may_already_be_sent, requeue_failed_queue_item
+        if bulk and may_already_be_sent(item):
+            return False
+        await requeue_failed_queue_item(db, item)
         return True
 
     if source in {"requirement", "requirements"} or _category_for_stage(err.error_stage) == "Matching":
@@ -483,7 +487,7 @@ async def retry_error(
     try:
         requeued = await _requeue_email_for(db, err)
     except HTTPException as exc:
-        # Too late to send this application: nothing left to retry, close the error.
+        # Too late, or already applied: nothing left to retry, close the error.
         requeued, closed_message = False, exc.detail
     err.retry_count = (err.retry_count or 0) + 1
     err.last_retry_at = datetime.now(timezone.utc)
@@ -550,15 +554,15 @@ async def bulk_error_action(
 
     now = datetime.now(timezone.utc)
     requeued = 0
-    too_late = 0
+    not_sent = 0
     for err in rows:
         if action == "retry":
             try:
-                done = await _requeue_email_for(db, err)
+                done = await _requeue_email_for(db, err, bulk=len(rows) > 1)
                 requeued += done
             except HTTPException:
-                done = True  # too late to send: close the error
-                too_late += 1
+                done = True  # too late, or already applied: close the error
+                not_sent += 1
             if done:
                 err.status = "CLOSED"
                 err.resolved_at = now
@@ -575,8 +579,8 @@ async def bulk_error_action(
         msg = f"Re-queued {requeued} of {len(rows)} items. The rest have no automatic re-run."
     else:
         msg = f"Recorded a retry on {len(rows)} errors. This stage has no automatic re-run."
-    if too_late:
-        msg += f" Closed {too_late} without sending: the time to apply has passed."
+    if not_sent:
+        msg += f" Closed {not_sent} without sending: already applied, or the time to apply has passed."
     return ErrorActionResultDTO(success=True, affected=len(rows), requeued=requeued, message=msg)
 
 

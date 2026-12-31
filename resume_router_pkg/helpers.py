@@ -612,7 +612,7 @@ async def _with_applied_flag(db, requirement_id, rows, matched_ids=None):
             select(EmailQueue.consultant_id).where(
                 EmailQueue.requirement_id == requirement_id,
                 EmailQueue.consultant_id.in_(ids),
-                EmailQueue.status.in_(["QUEUED", "PROCESSING"]),
+                EmailQueue.status.in_(["QUEUED", "PROCESSING", "SENDING"]),
             )
         )
         applied |= {x[0] for x in res.all()}

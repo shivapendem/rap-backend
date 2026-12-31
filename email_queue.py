@@ -14,7 +14,7 @@ from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, or_
+from sqlalchemy import select, func, or_, and_
 
 from database import get_db
 from auth import get_current_user
@@ -49,14 +49,75 @@ def _normalize_cc(raw: Optional[str], exclude: list) -> str:
     return ",".join(out)
 
 
-async def _assert_not_already_applied(db, requirement_id, consultant_id, consultant_name=None):
+# An email in one of these will be, or is being, sent.
+OPEN_STATUSES = ("QUEUED", "PROCESSING", "SENDING")
+# Written by the cron worker (email_queue.py there): keep both in step.
+MAY_BE_SENT_PREFIX = "This may already have been sent"
+SENT_UPDATING_PREFIX = "Sent. Updating the application"
+RETRY_WAIT_PREFIX = "Waiting to retry"
+OPEN_EMAIL_INDEX = "uq_email_queue_open_application"
+
+
+async def ensure_open_email_index(engine) -> None:
+    """At most one open email per requirement and consultant, enforced by the
+    database. Idempotent; never raises. Cannot be created while duplicates are
+    still open: that is printed, and it is tried again at the next start."""
+    if engine.dialect.name != "postgresql":
+        return
+    from sqlalchemy import text
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(text("SET LOCAL lock_timeout = '5s'"))
+            await conn.execute(text(
+                f"CREATE UNIQUE INDEX IF NOT EXISTS {OPEN_EMAIL_INDEX} "
+                "ON email_queue (requirement_id, consultant_id) "
+                "WHERE requirement_id IS NOT NULL AND status IN ('QUEUED', 'PROCESSING', 'SENDING')"
+            ))
+    except Exception as exc:
+        print(f"[email-queue] WARNING: {OPEN_EMAIL_INDEX} was not created, "
+              f"are there duplicate open emails? {exc!r}")
+
+
+async def _lock_application(db, requirement_id, consultant_id) -> None:
+    """Hold this requirement + consultant until the request commits, so of two
+    simultaneous sends the second one sees the first (PostgreSQL only)."""
+    from sqlalchemy import text
+    if db.get_bind().dialect.name == "postgresql":
+        await db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"rap-apply:{requirement_id}:{consultant_id}"},
+        )
+
+
+async def add_open_email(db, item, detail=None) -> None:
+    """Add a new queue item. The unique index is the last guard against a
+    duplicate: answer 409 instead of a server error."""
+    from sqlalchemy.exc import IntegrityError
+    try:
+        async with db.begin_nested():
+            db.add(item)
+    except IntegrityError as exc:
+        if OPEN_EMAIL_INDEX not in str(exc):
+            raise
+        raise HTTPException(status_code=409, detail=detail or "This application is already in the email queue.")
+
+
+async def _assert_not_already_applied(db, requirement_id, consultant_id, consultant_name=None,
+                                      detail=None, retry=False):
     """409 if THIS consultant already has a SENT application (or a send still
     queued) for THIS requirement. The check is per (requirement_id, consultant_id):
     other consultants on the same requirement are unaffected, and FAILED
-    applications can still be retried."""
+    applications can still be retried.
+
+    A new application takes a lock that lasts until the request commits, so call
+    this in the same transaction as the insert. It is also refused while the
+    last email may already have gone out: only a deliberate Retry sends that
+    one again. `retry` skips both (the unique index guards retries)."""
     if not requirement_id or not consultant_id:
         return
     from models import Application, EmailQueue
+    if not retry:
+        await _lock_application(db, requirement_id, consultant_id)
     sent = (await db.execute(
         select(Application.id).where(
             Application.requirement_id == requirement_id,
@@ -70,15 +131,34 @@ async def _assert_not_already_applied(db, requirement_id, consultant_id, consult
             select(EmailQueue.id).where(
                 EmailQueue.requirement_id == requirement_id,
                 EmailQueue.consultant_id == consultant_id,
-                EmailQueue.status.in_(["QUEUED", "PROCESSING"]),
+                or_(
+                    EmailQueue.status.in_(OPEN_STATUSES),
+                    # Sent a moment ago; the application is about to say so.
+                    and_(EmailQueue.status == "SENT", EmailQueue.status_text.like(f"{SENT_UPDATING_PREFIX}%")),
+                ),
             ).limit(1)
         )).first()
     if sent or queued:
         who = consultant_name or "This consultant"
         raise HTTPException(
             status_code=409,
-            detail=f"{who} has already applied to this requirement. Select a different consultant.",
+            detail=detail or f"{who} has already applied to this requirement. Select a different consultant.",
         )
+    if not retry:
+        unsure = (await db.execute(
+            select(EmailQueue.id).where(
+                EmailQueue.requirement_id == requirement_id,
+                EmailQueue.consultant_id == consultant_id,
+                EmailQueue.status == "FAILED",
+                EmailQueue.status_text.like(f"{MAY_BE_SENT_PREFIX}%"),
+            ).limit(1)
+        )).first()
+        if unsure:
+            raise HTTPException(
+                status_code=409,
+                detail="The last email for this application may already have been sent. Check the Gmail "
+                       "Sent folder. If it is not there, use Retry on the Email Queue page.",
+            )
 
 
 class EmailQueueCreateRequest(BaseModel):
@@ -161,7 +241,14 @@ async def calculate_next_scheduled_at(db: AsyncSession, from_email: str) -> date
         select(func.max(func.coalesce(EmailQueue.scheduled_at, EmailQueue.created_at)))
         .where(
             func.lower(EmailQueue.from_email) == norm_from,
-            EmailQueue.status.in_(["QUEUED", "SENT", "PROCESSING"])
+            EmailQueue.status.in_(["QUEUED", "SENT", "PROCESSING", "SENDING"]),
+            # An email waiting for a retry (up to 45 minutes away) must not
+            # hold up this sender's new emails. The worker keeps the gap when
+            # the retry goes out.
+            ~and_(
+                EmailQueue.status == "QUEUED",
+                func.coalesce(EmailQueue.status_text, "").like(f"{RETRY_WAIT_PREFIX}%"),
+            ),
         )
     )
     res_eq = await db.execute(stmt_eq)
@@ -537,7 +624,7 @@ async def create_email_queue(
         sent_by_user_id=current_user.id,
         scheduled_at=scheduled_at,
     )
-    db.add(item)
+    await add_open_email(db, item)
     # BUG FIX: the Apply button on the dashboard and "My Applications" both
     # only update once the ACTUAL send happens — a background worker run
     # up to 60s+ later. Until then the button kept showing "Apply Now"
@@ -670,7 +757,7 @@ async def list_email_queue(
     # (the second application of the same .where() clause is a no-op)
     # but confusing and worth cleaning up.
     if status:
-        valid_statuses = {"QUEUED", "PROCESSING", "SENT", "FAILED"}
+        valid_statuses = {"QUEUED", "PROCESSING", "SENDING", "SENT", "FAILED"}
         status_upper = status.strip().upper()
         if status_upper not in valid_statuses:
             raise HTTPException(status_code=422, detail=f"status must be one of {sorted(valid_statuses)}")
@@ -1310,7 +1397,7 @@ async def send_email_now(
         sent_by_user_id=current_user.id,
         scheduled_at=scheduled_at,
     )
-    db.add(item)
+    await add_open_email(db, item)
 
     if body.requirement_id:
         from models import Application, RequirementConsultantMatch
@@ -1711,14 +1798,22 @@ async def update_email_queue_status(
             detail="Consultants cannot set an email to SENT or FAILED; status is set automatically when the email is sent.",
         )
 
-    # Putting a failed email back in the queue is a retry (same rule as below).
-    if body.status == "QUEUED" and item.status == "FAILED":
-        from permission_service import assert_open_for_application
-        await assert_open_for_application(db, item.requirement_id, item.consultant_id)
-
-    item.status = body.status
+    # The only change a person may make is FAILED -> QUEUED, which is a retry.
+    # Every other status is the result of a real send, written by the worker:
+    # putting a sent email back in the queue sent it to the client twice.
+    if body.status != item.status:
+        if body.status != "QUEUED" or item.status != "FAILED":
+            raise HTTPException(
+                status_code=409,
+                detail=f"An email that is {item.status} cannot be set to {body.status}. Only a failed email can be retried.",
+            )
+        await requeue_failed_queue_item(db, item)
     await db.commit()
     return {"success": True, "id": str(item.id), "status": item.status}
+
+
+def may_already_be_sent(item) -> bool:
+    return (item.status_text or "").startswith(MAY_BE_SENT_PREFIX)
 
 
 async def requeue_failed_queue_item(db: AsyncSession, item, app=None) -> None:
@@ -1735,12 +1830,21 @@ async def requeue_failed_queue_item(db: AsyncSession, item, app=None) -> None:
     from models import Application, RequirementConsultantMatch
     from permission_service import assert_open_for_application
 
+    # 409 if already sent, or another email for it is waiting.
+    await _assert_not_already_applied(db, item.requirement_id, item.consultant_id, retry=True)
     # A retry sends the application now, so it must still be allowed.
     await assert_open_for_application(db, item.requirement_id, item.consultant_id)
 
-    item.status = "QUEUED"
-    item.status_text = None
-    item.scheduled_at = datetime.now(timezone.utc)
+    from sqlalchemy.exc import IntegrityError
+    try:
+        async with db.begin_nested():
+            item.status = "QUEUED"
+            item.status_text = None
+            item.scheduled_at = datetime.now(timezone.utc)
+    except IntegrityError as exc:
+        if OPEN_EMAIL_INDEX not in str(exc):
+            raise
+        raise HTTPException(status_code=409, detail="This application is already in the email queue.")
 
     if app is None and item.requirement_id:
         app = (await db.execute(
@@ -1797,11 +1901,8 @@ async def retry_failed_email_queue_item(
     if item.status != "FAILED":
         raise HTTPException(status_code=400, detail="Only failed emails can be retried")
 
-    # Same duplicate guard as creating a new queue item: 409 if this
-    # consultant already has a SENT application (or another send still
-    # queued) for the same requirement.
-    await _assert_not_already_applied(db, item.requirement_id, item.consultant_id)
-
+    # Includes the duplicate guard: 409 if this consultant already has a SENT
+    # application (or another send still queued) for the same requirement.
     await requeue_failed_queue_item(db, item)
 
     await db.commit()
@@ -1827,7 +1928,7 @@ async def delete_email_queue_item(
 
     # BE-8: the worker is sending this one now; deleting it would leave the
     # application out of step with what actually goes out.
-    if item.status == "PROCESSING":
+    if item.status in ("PROCESSING", "SENDING"):
         raise HTTPException(
             status_code=409,
             detail="This email is being sent right now and cannot be deleted. Try again in a moment.",
@@ -1839,7 +1940,7 @@ async def delete_email_queue_item(
                 EmailQueue.consultant_id == item.consultant_id,
                 EmailQueue.requirement_id == item.requirement_id,
                 EmailQueue.id != item.id,
-                EmailQueue.status.in_(("QUEUED", "PROCESSING", "SENT")),
+                EmailQueue.status.in_((*OPEN_STATUSES, "SENT")),
             ).limit(1)
         )).scalar_one_or_none()
 

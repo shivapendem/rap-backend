@@ -324,10 +324,16 @@ async def apply_to_requirement(
     # resolution, real filename), instead of maintaining a second,
     # diverging "apply" implementation that only pretends to send.
     from models import EmailQueue
-    from email_queue import EMAIL_ATTACHMENT_S3_PREFIX, calculate_next_scheduled_at
+    from email_queue import (
+        EMAIL_ATTACHMENT_S3_PREFIX, _assert_not_already_applied, add_open_email, calculate_next_scheduled_at,
+    )
     from email_template import build_application_email, resolve_sender_fields
     from pathlib import Path
     import uuid as _uuid
+
+    # A send still waiting in the queue counts as applied too.
+    already_applied = "You have already applied to this requirement."
+    await _assert_not_already_applied(db, requirement_id, consultant.id, detail=already_applied)
 
     sender = resolve_sender_fields(current_user, consultant)
     email_content = build_application_email(
@@ -410,6 +416,9 @@ async def apply_to_requirement(
                 detail="Could not retrieve the resume file to attach. Please check your resume and try again.",
             )
 
+    # Checked again, now holding the lock until the commit below: storing the
+    # resume ended the transaction, and a second click may have queued it.
+    await _assert_not_already_applied(db, requirement_id, consultant.id, detail=already_applied)
     scheduled_at = await calculate_next_scheduled_at(db, consultant.email or "")
     queue_item = EmailQueue(
         consultant_id=consultant.id,
@@ -425,7 +434,7 @@ async def apply_to_requirement(
         sent_by_user_id=current_user.id,
         scheduled_at=scheduled_at,
     )
-    db.add(queue_item)
+    await add_open_email(db, queue_item, detail=already_applied)
 
     app = (await db.execute(
         select(Application).where(
